@@ -1,0 +1,517 @@
+import XCTest
+
+@testable import Move
+
+final class JournalTests: XCTestCase {
+  func testRecoveryAndFinish() throws {
+    let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite")) }
+    let store = Store(url: url)
+    store.start(store.journal.routines[0])
+    store.journal.active?.exercises[0].sets[0] = Entry(weight: 30, reps: 10, done: true)
+    let reloaded = Store(url: url)
+    XCTAssertEqual(reloaded.journal.active?.completed.count, 1)
+    reloaded.finish()
+    let reopened = Store(url: url)
+    let saved = reopened.journal
+    let last = try reopened.database?.workout(lift: "Squat")
+    XCTAssertNil(saved.active)
+    XCTAssertEqual(last?.exercises.count, 1)
+    XCTAssertEqual(last?.volume, 300)
+    XCTAssertEqual(last?.fresh().completed.count, 0)
+    XCTAssertEqual(saved.routines[0].completed.count, 0)
+  }
+
+  func testImport() throws {
+    let items = RoutineImport.parse("Bench press 3x8 @ 100 lb\nSquat 2 × 10 50 kg")
+    let exercises = RoutineImport.convert(items, journal: Journal())
+    XCTAssertEqual(exercises.count, 2)
+    XCTAssertEqual(exercises.first?.name, "Bench Press")
+    XCTAssertEqual(exercises.first?.sets.count, 3)
+    XCTAssertEqual(try XCTUnwrap(exercises.first?.sets.first?.weight), 45.359, accuracy: 0.001)
+    XCTAssertEqual(exercises.last?.sets.last?.weight, 50)
+    XCTAssertTrue(
+      RoutineImport.convert(RoutineImport.parse("Squat 500x2"), journal: Journal()).isEmpty)
+  }
+
+  func testWeekBoundary() throws {
+    let db = try temporaryDatabase()
+    let date = Date.now
+    let week = try XCTUnwrap(Calendar.current.dateInterval(of: .weekOfYear, for: date))
+    for end in [week.start, week.end, week.start.addingTimeInterval(-1)] {
+      var session = Journal().routines[0]
+      session.ended = end
+      try db.insert(session)
+    }
+    XCTAssertEqual(try db.dates(in: week).count, 1)
+  }
+}
+
+extension JournalTests {
+  private func temporaryDatabase() throws -> Database {
+    let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+    return try Database(folder.appending(path: "test.sqlite"))
+  }
+
+  func testExerciseSuggestions() {
+    XCTAssertEqual(ExerciseSearch.suggestions("rdl", known: [:]).first, "Romanian Deadlift")
+    XCTAssertEqual(ExerciseSearch.suggestions("ohp", known: [:]).first, "Overhead Press")
+    XCTAssertEqual(
+      ExerciseSearch.suggestions("press ben", known: ["Bench Press": 12]).first, "Bench Press")
+    XCTAssertEqual(ExerciseSearch.suggestions("test", known: ["Test Lift": 1]).first, "Test Lift")
+    XCTAssertEqual(ExerciseSearch.canonical("push up"), "Push-Up")
+  }
+
+  func testLargeHistory() throws {
+    let db = try temporaryDatabase()
+    let start = Date(timeIntervalSince1970: 1_500_000_000)
+    try db.transaction {
+      for i in 0..<10_000 {
+        let time = start.addingTimeInterval(Double(i) * 86400)
+        let set = Entry(weight: i == 5555 ? 999 : Double(i % 170), reps: 8, done: true)
+        try db.insert(
+          Workout(
+            name: "Test", exercises: [Exercise(name: "Bench Press", sets: [set])], started: time,
+            ended: time))
+      }
+    }
+    let first = try db.page()
+    let second = try db.page(after: first.last)
+    XCTAssertEqual(first.count, 40)
+    XCTAssertEqual(second.count, 40)
+    XCTAssertTrue(Set(first.map(\.id)).isDisjoint(with: second.map(\.id)))
+    let reader = try Database(db.url, reader: true)
+    let clock = ContinuousClock()
+    let before = clock.now
+    let series = try reader.series(name: "Bench Press", since: .distantPast, reps: false)
+    print("10k chart query: \(clock.now - before), \(series.count) points")
+    XCTAssertLessThanOrEqual(series.count, 262)
+    XCTAssertEqual(series.first?.date, start)
+    XCTAssertEqual(series.last?.date, first.first?.end)
+    XCTAssertEqual(series.map(\.value).max(), 999)
+    XCTAssertEqual(series.map(\.date), series.map(\.date).sorted())
+    XCTAssertEqual(try db.totals()["Bench Press"], 10_000)
+    let exported = try XCTUnwrap(db.summary().first)
+    XCTAssertEqual(exported.sessions, 10_000)
+    XCTAssertEqual(exported.bestKg, 999)
+    try db.delete(first[0].id)
+    XCTAssertEqual(try db.totals()["Bench Press"], 9999)
+    XCTAssertEqual(try db.workout(routine: "Test")?.id.uuidString, first[1].id)
+  }
+
+  func testLegacyMigrationIsIdempotent() throws {
+    let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer {
+      try? FileManager.default.removeItem(at: url)
+      try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite"))
+    }
+    var json = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: JSONEncoder().encode(Journal())) as? [String: Any])
+    var previous = Workout.routine("Upper", ["Bench Press"])
+    previous.ended = .now
+    previous.exercises[0].sets[0].done = true
+    json["history"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode([previous]))
+    try JSONSerialization.data(withJSONObject: json).write(to: url)
+    XCTAssertEqual(Store(url: url).latest?.name, "Upper")
+    XCTAssertEqual(Store(url: url).totals["Bench Press"], 1)
+  }
+}
+
+extension JournalTests {
+  func testStreamingHistoryImport() throws {
+    let db = try temporaryDatabase()
+    let file = db.url.deletingLastPathComponent().appending(path: "history.jsonl")
+    func record(_ id: UUID, name: String = "Morning") -> String {
+      #"{"id":"\#(id)","name":"\#(name)","started":"2025-01-01T09:00:00Z","ended":"2025-01-01T10:00:00Z","exercises":[{"name":"Squat","sets":[{"kg":65.5,"reps":8}]}]}"#
+    }
+    func write(_ text: String) throws { try Data(text.utf8).write(to: file) }
+    let first = UUID()
+    try write(
+      record(first) + "\r\n" + (1..<10_000).map { _ in record(UUID()) }.joined(separator: "\n"))
+    var checked = 0
+    XCTAssertEqual(try HistoryImport.run(file: file, database: db) { checked = $0 }.added, 10_000)
+    XCTAssertEqual(checked, 10_000)
+    let export = try HistoryExport.prepare(databaseURL: db.url)
+    XCTAssertEqual(export.count, 10_000)
+    XCTAssertEqual(try HistoryImport.run(file: export.file, database: db).skipped, 10_000)
+    XCTAssertEqual(try db.totals()["Squat"], 10_000)
+    try write(record(first))
+    XCTAssertEqual(try HistoryImport.run(file: file, database: db).skipped, 1)
+    for invalid in [
+      "{}", record(first, name: "Conflict"), String(repeating: "a", count: 262145),
+      record(UUID()).replacingOccurrences(of: "65.5", with: "-1"),
+    ] {
+      try write(record(UUID()) + "\n" + invalid)
+      XCTAssertThrowsError(try HistoryImport.run(file: file, database: db)) {
+        XCTAssertTrue($0.localizedDescription.contains("Line 2"))
+      }
+      XCTAssertEqual(try db.totals()["Squat"], 10_000)
+    }
+  }
+}
+
+extension JournalTests {
+  func testWorkoutCSVFormats() throws {
+    let db = try temporaryDatabase()
+    let file = db.url.deletingLastPathComponent().appending(path: "workouts.csv")
+    let strong = """
+      Date;Workout Name;Duration;Exercise Name;Set Order;Weight;Reps;Notes
+      2025-01-01 10:00:00;Morning;1h 2m;Squat;1;100,5;8;"long
+      note"
+      2025-01-01 10:00:00;Morning;1h 2m;Squat;2;101;6;
+      2025-01-02 10:00:00;Evening;00:20:01;Squat;1;80;10;
+      """
+    try Data(strong.utf8).write(to: file)
+    XCTAssertEqual(try HistoryImport.run(file: file, database: db, defaultPounds: true).added, 2)
+    let morning = try XCTUnwrap(db.workout(routine: "Morning"))
+    XCTAssertEqual(morning.duration, 3720)
+    XCTAssertEqual(morning.completed.count, 2)
+    XCTAssertEqual(morning.completed[0].weight, 100.5 / 2.20462262185, accuracy: 0.001)
+    XCTAssertEqual(try HistoryImport.run(file: file, database: db, defaultPounds: true).skipped, 2)
+    let hevy = """
+      title,start_time,end_time,exercise_title,weight_kg,reps,duration_seconds
+      "Core, Day","1 Jan 2025, 11:30","1 Jan 2025, 12:00",Plank,0,,45
+      "Core, Day","1 Jan 2025, 11:30","1 Jan 2025, 12:00",Squat,80,5,
+      """
+    try Data(hevy.utf8).write(to: file)
+    XCTAssertEqual(try HistoryImport.run(file: file, database: db, defaultPounds: true).added, 1)
+    let core = try XCTUnwrap(db.workout(routine: "Core, Day"))
+    XCTAssertEqual(core.duration, 1800)
+    XCTAssertEqual(core.completed.map(\.reps), [45, 5])
+    XCTAssertEqual(core.completed.last?.weight, 80)
+    // Preserve a trailing empty Notes column when tab-delimited.
+    let tabbed = strong.replacingOccurrences(of: ";", with: "\t")
+    try Data(tabbed.utf8).write(to: file)
+    XCTAssertEqual(try HistoryImport.run(file: file, database: db, defaultPounds: true).skipped, 2)
+  }
+}
+
+extension JournalTests {
+  func testRoutineFormats() {
+    let items = RoutineImport.parse(
+      """
+      • Squat: 3 sets of 8 reps at 60,5 KG
+      2. Bench Press 100 lbs x 8 x 3
+      - Plank 3×45
+      """)
+    XCTAssertEqual(items.map(\.sets), [3, 3, 3])
+    XCTAssertEqual(items.map(\.reps), [8, 8, 45])
+    XCTAssertEqual(items.map(\.weight), [60.5, 100, 0])
+  }
+}
+
+extension JournalTests {
+  func testCancelledHistoryRollsBack() async throws {
+    let db = try temporaryDatabase()
+    let file = db.url.deletingLastPathComponent().appending(path: "cancel.csv")
+    let rows = (0..<300).map { "2025-01-01 09:00:00,Day \($0),20m,Squat,20,8" }
+    let text =
+      "Date,Workout Name,Duration,Exercise Name,Weight,Reps\n" + rows.joined(separator: "\n")
+    try Data(text.utf8).write(to: file)
+    let task = Task {
+      try HistoryImport.run(file: file, database: db) { _ in
+        withUnsafeCurrentTask { $0?.cancel() }
+      }
+    }
+    do {
+      _ = try await task.value
+      XCTFail("Cancelled import committed")
+    } catch is CancellationError {}
+    XCTAssertTrue(try db.page().isEmpty)
+    XCTAssertTrue(try db.totals().isEmpty)
+  }
+}
+
+extension JournalTests {
+  func testHistorySearchAcrossPages() throws {
+    let db = try temporaryDatabase()
+    try db.transaction {
+      for index in 0..<55 {
+        let lift = Exercise(name: "Incline Press", sets: [Entry(done: true)])
+        let date = Date(timeIntervalSince1970: Double(index) + 1_600_000_000)
+        try db.insert(
+          Workout(
+            name: index == 0 ? "100% Day" : "Morning", exercises: [lift], started: date, ended: date
+          ))
+      }
+    }
+    let first = try db.page(matching: " PRESS ")
+    XCTAssertEqual(first.count, 40)
+    let rest = try db.page(after: first.last, matching: "press")
+    XCTAssertEqual(rest.count, 15)
+    XCTAssertEqual(rest.last?.name, "100% Day")
+    XCTAssertEqual(try db.page(matching: "%").count, 1)
+    XCTAssertTrue(try db.page(matching: "absent").isEmpty)
+  }
+}
+
+extension JournalTests {
+  func testHistoryExportRoundTrip() throws {
+    let source = try temporaryDatabase()
+    let destination = try temporaryDatabase()
+    let start = Date(timeIntervalSinceReferenceDate: 812345678.9876543)
+    let workout = Workout(
+      name: "Café \"A\"",
+      exercises: [
+        Exercise(name: "Plank", sets: [Entry(weight: 0, reps: 45, done: true)]),
+        Exercise(
+          name: "Row",
+          sets: [
+            Entry(weight: 35 / 2.20462262185, reps: 9, done: true),
+            Entry(weight: 17.75, reps: 7, done: true),
+          ]),
+      ], started: start, ended: start.addingTimeInterval(140.25))
+    try source.insert(workout)
+    var journal = Journal()
+    journal.active = workout.fresh()
+    try source.save(journal)
+    let export = try HistoryExport.prepare(databaseURL: source.url)
+    XCTAssertEqual(export.count, 1)
+    XCTAssertEqual(try HistoryImport.run(file: export.file, database: source).skipped, 1)
+    XCTAssertEqual(try HistoryImport.run(file: export.file, database: destination).added, 1)
+    let restored = try XCTUnwrap(destination.workout(id: workout.id.uuidString))
+    XCTAssertEqual(try HistoryRecord.from(restored), try HistoryRecord.from(workout))
+    XCTAssertEqual(restored.completed.count, 3)
+    XCTAssertEqual(try destination.totals(), try source.totals())
+    XCTAssertNil(try destination.load())
+
+  }
+
+  func testExportRejectsUnrestorableHistory() throws {
+    let db = try temporaryDatabase()
+    XCTAssertThrowsError(try HistoryExport.prepare(databaseURL: db.url))
+    try db.insert(Workout(name: "Invalid", exercises: [], ended: .now))
+    XCTAssertThrowsError(try HistoryExport.prepare(databaseURL: db.url))
+  }
+}
+
+extension JournalTests {
+  func testExportCancellationAndCleanup() async throws {
+    let db = try temporaryDatabase()
+    let date = Date.now
+    try db.transaction {
+      for _ in 0..<251 {
+        try db.insert(
+          Workout(
+            name: "A",
+            exercises: [
+              Exercise(name: "Row", sets: [Entry(done: true)])
+            ], started: date, ended: date))
+      }
+    }
+    let url = db.url
+    let task = Task.detached {
+      try HistoryExport.prepare(databaseURL: url) { _ in
+        withUnsafeCurrentTask { $0?.cancel() }
+      }
+    }
+    do {
+      _ = try await task.value
+      XCTFail("Cancelled export returned a file")
+    } catch is CancellationError {}
+    let file: URL
+    do {
+      let export = try HistoryExport.prepare(databaseURL: url)
+      file = export.file
+      XCTAssertEqual(export.count, 251)
+    }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+  }
+}
+
+extension JournalTests {
+  func testStagedImportAndOriginal() async throws {
+    let db = try temporaryDatabase()
+    let input = db.url.deletingLastPathComponent().appending(path: "training.txt")
+    let text = """
+      Day|Session|Movement|Sets|Repetitions|Load|Unit|RPE
+      2025-05-01|Morning|Bench|3|8|100|lb|7
+      2025-05-01|Morning|Row|2|12|25|kg|9
+      """
+    try Data(text.utf8).write(to: input)
+    let stage = try await HistoryStage.prepare(file: input, pounds: false, notes: false) { _ in }
+    XCTAssertTrue(try db.page().isEmpty)
+    XCTAssertEqual(stage.count, 1)
+    XCTAssertEqual(try stage.commit(to: db.url, keepOriginal: true).added, 1)
+    XCTAssertEqual(try stage.commit(to: db.url, keepOriginal: false).skipped, 1)
+    XCTAssertEqual(try db.totals(), ["Bench": 3, "Row": 2])
+    let workout = try XCTUnwrap(db.workout(routine: "Morning"))
+    XCTAssertEqual(workout.completed[0].weight, 100 / 2.20462262185, accuracy: 0.001)
+    XCTAssertEqual(workout.completed.last?.weight, 25)
+    let folders = try FileManager.default.contentsOfDirectory(
+      at: HistoryStage.archives(for: db.url), includingPropertiesForKeys: nil)
+    XCTAssertEqual(
+      try Data(contentsOf: folders[0].appending(path: "training.txt")), Data(text.utf8))
+    try Data(text.replacingOccurrences(of: "100", with: "110").utf8).write(to: input)
+    let changed = try await HistoryStage.prepare(file: input, pounds: false, notes: false) { _ in }
+    XCTAssertThrowsError(try changed.commit(to: db.url, keepOriginal: true))
+    XCTAssertEqual(try db.totals(), ["Bench": 3, "Row": 2])
+  }
+
+  func testLargeJSONArrayPreview() async throws {
+    let count = 100_000
+    let db = try temporaryDatabase()
+    let input = db.url.deletingLastPathComponent().appending(path: "log.json")
+    let stream = OutputStream(url: input, append: false)!
+    stream.open()
+    func write(_ string: String) {
+      let bytes = Array(string.utf8)
+      XCTAssertEqual(stream.write(bytes, maxLength: bytes.count), bytes.count)
+    }
+    write("[")
+    for i in 0..<count {
+      if i > 0 { write(",") }
+      write(
+        #"{"date":"2025-04-\#(10 + i % 20)","workout":"Day \#(i)","exercise":"Row } \"A\"","kg":51.5,"reps":9}"#
+      )
+    }
+    write("]")
+    stream.close()
+    let clock = ContinuousClock()
+    var before = rusage()
+    getrusage(RUSAGE_SELF, &before)
+    let start = clock.now
+    let stage = try await HistoryStage.prepare(file: input, pounds: false, notes: false) { _ in }
+    let checked = clock.now
+    XCTAssertEqual(stage.count, count)
+    XCTAssertEqual(try stage.commit(to: db.url, keepOriginal: false).added, count)
+    var after = rusage()
+    getrusage(RUSAGE_SELF, &after)
+    print("100k process peak RSS increase \(after.ru_maxrss - before.ru_maxrss) bytes")
+    print("100k JSON preview \(checked - start), commit \(clock.now - checked)")
+    XCTAssertEqual(try db.totals()["Row } \"A\""], count)
+    try Data("[{\"date\":\"2025-01-01\",\"exercise\":\"Row\",\"reps\":2},".utf8).write(to: input)
+    XCTAssertThrowsError(try HistoryImport.run(file: input, database: db))
+    XCTAssertEqual(try db.page(matching: "Workout").count, 0)
+  }
+
+  func testNotesSplitAndCarryContext() async throws {
+    let db = try temporaryDatabase()
+    let file = db.url.deletingLastPathComponent().appending(path: "notes.txt")
+    let out = file.appendingPathExtension("tsv")
+    try Data(Array(repeating: "Row", count: 101).joined(separator: "\n").utf8).write(to: file)
+    var seen = 0
+    let ignored = try await HistoryNotes.convert(
+      file, to: out, progress: { _ in },
+      extract: {
+        lines, prior in
+        if lines.count > 3 { throw DatabaseError(errorDescription: "Too long") }
+        XCTAssertEqual(prior, seen == 0 ? "" : String(seen))
+        let rows = lines.enumerated().map { i, name in
+          NoteBatch.Row(
+            line: i + 1, date: "2025-01-01", workout: "Session \(seen+i)", duration: nil,
+            exercise: name, sets: 1,
+            reps: 5, weight: 5, unit: "kg")
+        }
+        seen += lines.count
+        return NoteBatch(rows: rows, headings: [], unparsed: [], context: String(seen))
+      })
+    XCTAssertEqual(ignored, 0)
+    XCTAssertEqual(seen, 101)
+    XCTAssertEqual(try HistoryImport.run(file: out, database: db).added, 101)
+  }
+}
+
+extension JournalTests {
+  func testManualMappingAndCancelledCommit() async throws {
+    let db = try temporaryDatabase()
+    let input = db.url.deletingLastPathComponent().appending(path: "unfamiliar.data")
+    let text = "Quand;Mouvement;Séries;Répétitions;Charge;Nom\n2025-05-01;Squat;4;8;60,5;Legs\n"
+    try Data(text.utf8).write(to: input)
+    XCTAssertEqual(try TableColumns.read(input).labels.count, 6)
+    let stage = try await HistoryStage.prepare(
+      file: input, pounds: false, notes: false,
+      mapping: ["Date", "Exercise", "Sets", "Reps", "Weight", "Workout"]
+    ) { _ in }
+    let url = db.url
+    let job = Task.detached {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return try stage.commit(to: url, keepOriginal: true)
+    }
+    do {
+      _ = try await job.value
+      XCTFail("Cancelled preview was committed")
+    } catch is CancellationError {}
+    XCTAssertTrue(try db.page().isEmpty)
+    XCTAssertEqual(try stage.commit(to: url, keepOriginal: false).added, 1)
+    let workout = try XCTUnwrap(db.workout(routine: "Legs"))
+    XCTAssertEqual(workout.completed.count, 4)
+    XCTAssertEqual(workout.completed.first?.weight, 60.5)
+  }
+}
+
+extension JournalTests {
+  func testNoteCoverageAndReport() async throws {
+    let db = try temporaryDatabase()
+    let folder = db.url.deletingLastPathComponent()
+    let input = folder.appending(path: "journal.md")
+    let output = folder.appending(path: "converted.tsv")
+    try Data("March 1, 2025\nRow 3x6\nfelt tired\n".utf8).write(to: input)
+    let count = try await HistoryNotes.convert(
+      input, to: output, progress: { _ in },
+      extract: { _, _ in
+        NoteBatch(
+          rows: [
+            .init(
+              line: 2, date: "2025-03-01", workout: "AM", duration: "00:25:00",
+              exercise: "Row", sets: 3, reps: 6, weight: 0, unit: "")
+          ],
+          headings: [1], unparsed: [3], context: "")
+      })
+    XCTAssertEqual(count, 1)
+    XCTAssertEqual(
+      try String(contentsOf: folder.appending(path: "Unparsed Notes.txt"), encoding: .utf8),
+      "3. felt tired\n")
+    XCTAssertEqual(try HistoryImport.run(file: output, database: db).added, 1)
+    XCTAssertEqual(try db.workout(routine: "AM")?.duration, 1500)
+    do {
+      _ = try await HistoryNotes.convert(
+        input, to: output, progress: { _ in },
+        extract: { _, _ in
+          NoteBatch(rows: [], headings: [], unparsed: [], context: "")
+        })
+      XCTFail("Unaccounted notes were accepted")
+    } catch {
+      XCTAssertTrue(error.localizedDescription.contains("Incomplete extraction"))
+    }
+  }
+}
+
+extension JournalTests {
+  func testTargetsStaySeparateFromActuals() throws {
+    let target = RepTarget(lower: 8, upper: 12)
+    let imported = RoutineImport.convert(RoutineImport.parse("Squat 3x8–12"), journal: Journal())
+    XCTAssertEqual(imported.first?.sets.first?.goal, target)
+    XCTAssertTrue(
+      RoutineImport.convert(RoutineImport.parse("Squat 3x12-8"), journal: Journal()).isEmpty)
+    let previous = Entry(weight: 62.5, reps: 10, done: true, target: target)
+    let workout = Workout(
+      name: "Lower", exercises: [Exercise(name: "Squat", sets: [previous])],
+      started: .now.addingTimeInterval(-300), ended: .now)
+    let copy = try JSONDecoder().decode(Workout.self, from: JSONEncoder().encode(workout))
+    var set = copy.fresh().exercises[0].sets[0]
+    XCTAssertEqual(set.goal, target)
+    XCTAssertEqual(set.weight, 0)
+    XCTAssertEqual(set.reps, 0)
+    set.toggleCompletion()
+    XCTAssertFalse(set.done)
+    set.reps = 7
+    set.weight = 55
+    set.toggleCompletion()
+    XCTAssertTrue(set.done)
+    XCTAssertEqual(set.goal, target)
+    XCTAssertEqual(set.reps, 7)
+    XCTAssertEqual(set.unlogged().weight, 0)
+    XCTAssertEqual(set.unlogged().goal, target)
+    let restored = try HistoryRecord.from(workout).workout()
+    XCTAssertEqual(restored.completed.first?.goal, target)
+    XCTAssertEqual(restored.completed.first?.weight, 62.5)
+    var legacy = Entry(weight: 10, reps: 6).unlogged()
+    XCTAssertEqual(legacy.weight, 0)
+    legacy.toggleCompletion()
+    XCTAssertTrue(legacy.done)
+    XCTAssertEqual(legacy.reps, 6)
+  }
+}

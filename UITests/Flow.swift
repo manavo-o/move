@@ -1,0 +1,420 @@
+import XCTest
+
+final class Flow: XCTestCase {
+  @MainActor func testLogWorkout() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    XCTAssertTrue(app.buttons["Start Workout"].waitForExistence(timeout: 8))
+    app.buttons["Start Workout"].tap()
+    let complete = app.buttons["Complete set 1"].firstMatch
+    XCTAssertTrue(complete.waitForExistence(timeout: 4))
+    complete.tap()
+    XCTAssertTrue(app.buttons["Skip"].waitForExistence(timeout: 4))
+    app.buttons["Skip"].tap()
+    app.buttons["Finish"].tap()
+    app.buttons["Finish Workout"].tap()
+    XCTAssertTrue(app.buttons["Minimize"].waitForNonExistence(timeout: 5))
+    app.tabBars.buttons["History"].tap()
+    XCTAssertTrue(app.staticTexts["Full Body"].waitForExistence(timeout: 4))
+    app.buttons["Export History"].tap()
+    XCTAssertTrue(app.buttons["Save to Files"].waitForExistence(timeout: 5))
+    app.buttons["Save to Files"].tap()
+    XCTAssertTrue(app.buttons["Save"].waitForExistence(timeout: 8))
+    if app.buttons["Cancel"].exists {
+      app.buttons["Cancel"].tap()
+    } else {
+      app.navigationBars.firstMatch.swipeDown()
+    }
+    XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
+    app.buttons["Done"].tap()
+    app.tabBars.buttons["Progress"].tap()
+    XCTAssertTrue(app.staticTexts["Muscle Groups"].waitForExistence(timeout: 4))
+    app.tabBars.buttons["Today"].tap()
+    app.staticTexts["Full Body"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["previousWorkout"].waitForExistence(timeout: 5))
+  }
+}
+
+extension Flow {
+  @MainActor func testStartFromRoutineAndResume() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.staticTexts["Upper Body"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Save"].waitForExistence(timeout: 5))
+    app.buttons["Start Workout"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Minimize"].waitForExistence(timeout: 6))
+    app.buttons["Minimize"].tap()
+    XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 5))
+    app.terminate()
+    app.launch()
+    XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 5))
+  }
+}
+
+extension Flow {
+  @MainActor func testAutocomplete() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.buttons["Empty Workout"].tap()
+    app.buttons["Add Exercise"].tap()
+    let search = app.searchFields.firstMatch
+    XCTAssertTrue(search.waitForExistence(timeout: 5))
+    search.tap()
+    search.typeText("rdl")
+    let suggestion = app.buttons.matching(
+      NSPredicate(format: "label BEGINSWITH %@", "Romanian Deadlift")
+    ).firstMatch
+    XCTAssertTrue(suggestion.waitForExistence(timeout: 5))
+    suggestion.tap()
+    XCTAssertTrue(app.staticTexts["Romanian Deadlift"].waitForExistence(timeout: 5))
+  }
+}
+
+extension Flow {
+  @MainActor func testImportReview() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.buttons["Import"].firstMatch.tap()
+    let notes = app.textViews.firstMatch
+    XCTAssertTrue(notes.waitForExistence(timeout: 5))
+    notes.tap()
+    notes.typeText("Squat 3x8 @ 100 lb")
+    app.buttons["Review Routine"].tap()
+    XCTAssertTrue(app.staticTexts["Squat"].waitForExistence(timeout: 5))
+    app.buttons["Save"].tap()
+    XCTAssertTrue(app.buttons["Import"].firstMatch.waitForExistence(timeout: 5))
+    app.swipeUp()
+    XCTAssertTrue(app.staticTexts["Imported Routine"].firstMatch.waitForExistence(timeout: 5))
+  }
+}
+
+extension Flow {
+  @MainActor private func capture(_ name: String) {
+    let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+    attachment.name = name
+    attachment.lifetime = .keepAlways
+    add(attachment)
+  }
+
+  @MainActor func testSwipesAndRest() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    let row = app.staticTexts["Upper Body"].firstMatch
+    XCTAssertTrue(row.waitForExistence(timeout: 8))
+    capture("Today")
+    row.swipeLeft()
+    let delete = app.buttons["Delete"].firstMatch
+    XCTAssertTrue(delete.waitForExistence(timeout: 4))
+    capture("Routine swipe")
+    delete.tap()
+    app.alerts.buttons["Cancel"].tap()
+    XCTAssertTrue(row.exists)
+    app.buttons["Start Workout"].tap()
+    let complete = app.buttons["Complete set 1"].firstMatch
+    XCTAssertTrue(complete.waitForExistence(timeout: 5))
+    capture("Live workout")
+    complete.tap()
+    app.buttons["+30s"].firstMatch.tap()
+    capture("Extended rest")
+    app.buttons["Skip"].firstMatch.tap()
+    app.buttons["Undo set 1"].firstMatch.tap()
+    XCTAssertFalse(app.buttons["Finish"].isEnabled)
+    complete.tap()
+    app.buttons["Finish"].tap()
+    app.buttons["Finish Workout"].tap()
+    XCTAssertTrue(app.buttons["Minimize"].waitForNonExistence(timeout: 5))
+    app.tabBars.buttons["History"].tap()
+    let session = app.staticTexts["Full Body"].firstMatch
+    XCTAssertTrue(session.waitForExistence(timeout: 5))
+    app.cells.containing(.staticText, identifier: "Full Body").firstMatch.swipeLeft()
+    XCTAssertTrue(delete.waitForExistence(timeout: 4))
+    capture("History swipe")
+    delete.tap()
+    app.alerts.buttons["Delete"].tap()
+    XCTAssertTrue(app.staticTexts["No Workouts Yet"].waitForExistence(timeout: 5))
+    app.buttons["Import History"].tap()
+    XCTAssertTrue(app.buttons["Choose History File"].waitForExistence(timeout: 5))
+    capture("History import")
+    app.buttons["Done"].tap()
+  }
+
+  @MainActor func testLargeText() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = [
+      "-testJournal", UUID().uuidString,
+      "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM",
+    ]
+    app.launch()
+    XCTAssertTrue(app.buttons["Start Workout"].waitForExistence(timeout: 8))
+    capture("Large Today")
+    app.buttons["Start Workout"].tap()
+    let set = app.buttons["Complete set 1"].firstMatch
+    XCTAssertTrue(set.waitForExistence(timeout: 5))
+    capture("Large workout")
+    set.tap()
+    XCTAssertTrue(app.buttons["Skip"].waitForExistence(timeout: 5))
+    capture("Large rest")
+    app.buttons["Skip"].tap()
+    app.buttons["Minimize"].tap()
+    XCTAssertTrue(app.buttons["Minimize"].waitForNonExistence(timeout: 5))
+    app.tabBars.buttons["Progress"].tap()
+    XCTAssertTrue(app.staticTexts["Muscle Groups"].waitForExistence(timeout: 5))
+    capture("Large Progress")
+  }
+}
+
+extension Flow {
+  @MainActor func testSettingsAndNewRoutine() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.buttons["Settings"].tap()
+    XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
+    capture("Settings")
+    app.buttons["Increment"].firstMatch.tap()
+    app.buttons["Done"].tap()
+    XCTAssertTrue(app.staticTexts["0 of 4 workouts"].waitForExistence(timeout: 5))
+    app.swipeUp()
+    app.buttons["New Routine"].firstMatch.tap()
+    XCTAssertFalse(app.buttons["Save"].isEnabled)
+    app.buttons["Add Exercise"].tap()
+    let search = app.searchFields.firstMatch
+    XCTAssertTrue(search.waitForExistence(timeout: 5))
+    search.tap()
+    search.typeText("Example Lift")
+    app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Create")).firstMatch.tap()
+    app.buttons["Add Set"].firstMatch.tap()
+    capture("Custom exercise")
+    app.buttons["Options for Example Lift"].firstMatch.tap()
+    app.buttons["Remove Exercise"].firstMatch.tap()
+    XCTAssertTrue(app.staticTexts["Example Lift"].waitForNonExistence(timeout: 4))
+    app.buttons["Cancel"].tap()
+  }
+}
+
+extension Flow {
+  @MainActor func testProgressAndRepeat() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.buttons["Start Workout"].tap()
+    app.buttons["Complete set 1"].firstMatch.tap()
+    app.buttons["Skip"].firstMatch.tap()
+    app.buttons["Finish"].tap()
+    app.buttons["Finish Workout"].tap()
+    XCTAssertTrue(app.buttons["Minimize"].waitForNonExistence(timeout: 5))
+    app.tabBars.buttons["Progress"].tap()
+    let pickers = app.segmentedControls.buttons
+    XCTAssertTrue(pickers["Best weight"].waitForExistence(timeout: 6))
+    for label in ["Best weight", "Most reps", "1M", "3M", "1Y", "All"] {
+      pickers[label].tap()
+    }
+    capture("Strength and periods")
+    app.swipeUp()
+    pickers["Back"].tap()
+    pickers["Front"].tap()
+    app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Legs")).firstMatch.tap()
+    capture("Muscle selection")
+    app.tabBars.buttons["History"].tap()
+    app.staticTexts["Full Body"].firstMatch.tap()
+    app.buttons["Repeat Workout"].tap()
+    XCTAssertTrue(app.buttons["Minimize"].waitForExistence(timeout: 5))
+    app.buttons["Minimize"].tap()
+    XCTAssertTrue(app.buttons["Minimize"].waitForNonExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["Repeat Workout"].isEnabled)
+    app.buttons["Open active workout"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Minimize"].waitForExistence(timeout: 5))
+    for _ in 0..<7 {
+      if app.buttons["Discard Workout"].firstMatch.exists
+        && app.buttons["Discard Workout"].firstMatch.isHittable
+      {
+        break
+      }
+      app.swipeUp()
+    }
+    app.buttons["Discard Workout"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Discard"].waitForExistence(timeout: 5))
+    app.buttons["Discard"].tap()
+    XCTAssertTrue(app.buttons["Minimize"].waitForNonExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["Repeat Workout"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["Repeat Workout"].isEnabled)
+  }
+}
+
+extension Flow {
+  @MainActor func testRepRangesAndBlankWeight() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.staticTexts["Upper Body"].firstMatch.tap()
+    let target = app.buttons["Set 1 target"].firstMatch
+    XCTAssertTrue(target.waitForExistence(timeout: 6))
+    XCTAssertFalse(app.textFields["Set 1 weight"].firstMatch.exists)
+    target.tap()
+    app.buttons["Range"].tap()
+    app.switches["Apply to All Sets"].firstMatch.coordinate(
+      withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)
+    ).tap()
+    app.buttons["Apply"].tap()
+    XCTAssertTrue(app.buttons["Start Workout"].waitForExistence(timeout: 5))
+    capture("Rep target routine")
+    app.buttons["Start Workout"].firstMatch.tap()
+    let weight = app.textFields["Set 1 weight"].firstMatch
+    let reps = app.textFields["Set 1 repetitions or seconds"].firstMatch
+    XCTAssertTrue(weight.waitForExistence(timeout: 6))
+    XCTAssertEqual(weight.value as? String ?? "", "")
+    XCTAssertTrue(app.staticTexts["8–12 reps"].firstMatch.exists)
+    XCTAssertFalse(app.buttons["Complete set 1"].firstMatch.isEnabled)
+    weight.tap()
+    weight.typeText("135")
+    XCTAssertEqual(weight.value as? String, "135")
+    reps.tap()
+    reps.typeText("12")
+    XCTAssertEqual(reps.value as? String, "12")
+    app.buttons["Done"].firstMatch.tap()
+    XCTAssertEqual(weight.value as? String, "135")
+    XCTAssertEqual(reps.value as? String, "12")
+    app.buttons["Complete set 1"].firstMatch.tap()
+    app.buttons["Skip"].tap()
+    app.buttons["Finish"].tap()
+    app.buttons["Finish Workout"].tap()
+    XCTAssertTrue(app.buttons["Minimize"].waitForNonExistence(timeout: 5))
+    app.staticTexts["Upper Body"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Start Workout"].waitForExistence(timeout: 5))
+    app.buttons["Start Workout"].firstMatch.tap()
+    XCTAssertTrue(weight.waitForExistence(timeout: 5))
+    XCTAssertEqual(weight.value as? String ?? "", "")
+    XCTAssertTrue(app.staticTexts["8–12 reps"].firstMatch.exists)
+    XCTAssertTrue(
+      app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Set 1 previous 135"))
+        .firstMatch.waitForExistence(timeout: 5))
+    capture("Previous result and rep target")
+  }
+}
+
+extension Flow {
+  @MainActor func testIslandRest() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.buttons["Start Workout"].tap()
+    app.buttons["Complete set 1"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Skip"].waitForExistence(timeout: 6))
+    XCUIDevice.shared.press(.home)
+    let home = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+    let timer = home.descendants(matching: .any).matching(
+      NSPredicate(format: "label BEGINSWITH %@", "Timer,")
+    ).firstMatch
+    guard timer.waitForExistence(timeout: 6) else {
+      app.activate()
+      app.buttons["Skip"].tap()
+      throw XCTSkip("Rest Live Activity unavailable")
+    }
+    capture("Compact Island")
+    timer.press(forDuration: 1)
+    XCTAssertTrue(home.buttons["+30s"].waitForExistence(timeout: 5))
+    capture("Expanded Island")
+    home.buttons["+30s"].tap()
+    app.activate()
+    XCTAssertTrue(app.buttons["Skip"].waitForExistence(timeout: 6))
+    let countdown = app.staticTexts["restCountdown"]
+    XCTAssertTrue(countdown.waitForExistence(timeout: 5))
+    // The original 90-second countdown is already below 1:30. Wait for
+    // the asynchronously delivered intent before capturing the result.
+    let extended = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "label MATCHES %@", "1:[3-5][0-9]"), object: countdown)
+    let result = XCTWaiter.wait(for: [extended], timeout: 8)
+    capture("After Island extension")
+    XCTAssertEqual(result, .completed, "Countdown after +30s: \(countdown.label)")
+    app.buttons["Skip"].tap()
+  }
+}
+
+extension Flow {
+  @MainActor func testCompanionStartsWithSharingAndWritesOff() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.buttons["Settings"].tap()
+    let companion = app.buttons["MCP Companion"]
+    XCTAssertTrue(companion.waitForExistence(timeout: 5))
+    if !companion.isHittable { app.swipeUp() }
+    companion.tap()
+    XCTAssertTrue(app.buttons["Start Sharing"].waitForExistence(timeout: 5))
+    XCTAssertEqual(app.switches["Allow Creating Routines"].firstMatch.value as? String, "0")
+  }
+}
+
+extension Flow {
+  @MainActor func testRoutineRevealAndDismiss() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    let first = app.staticTexts["Full Body"].firstMatch
+    let second = app.staticTexts["Upper Body"].firstMatch
+    XCTAssertTrue(second.waitForExistence(timeout: 8))
+    let title = app.staticTexts["Weekly Goal"].firstMatch
+    XCTAssertTrue(title.exists)
+    let delete = app.buttons["Delete"].firstMatch
+    let origin = second.frame.minY
+    let row = app.buttons.containing(.staticText, identifier: "Full Body").firstMatch
+    let start = row.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+    start.press(
+      forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: -24, dy: 0)),
+      withVelocity: .slow, thenHoldForDuration: 0.3)
+    XCTAssertFalse(delete.exists)
+    row.swipeLeft()
+    XCTAssertTrue(delete.waitForExistence(timeout: 3))
+    XCTAssertEqual(second.frame.minY, origin, accuracy: 1)
+    capture("First routine revealed")
+    row.swipeRight()
+    XCTAssertTrue(delete.waitForNonExistence(timeout: 3))
+    second.swipeLeft()
+    XCTAssertTrue(delete.waitForExistence(timeout: 3))
+    app.swipeUp()
+    XCTAssertTrue(delete.waitForNonExistence(timeout: 3))
+    XCTAssertTrue(app.buttons["New Routine"].isHittable)
+    XCTAssertTrue(first.exists)
+  }
+}
+
+extension Flow {
+  @MainActor func testTodayLargestText() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = [
+      "-testJournal", UUID().uuidString,
+      "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+    ]
+    app.launch()
+    let goal = app.staticTexts["Weekly Goal"]
+    XCTAssertTrue(goal.waitForExistence(timeout: 8))
+    let count = app.staticTexts["0 of 3 workouts"]
+    XCTAssertGreaterThanOrEqual(count.frame.minY, goal.frame.maxY)
+    XCTAssertTrue(app.buttons["Start Workout"].exists)
+    capture("Today largest text")
+    app.swipeUp()
+    let routines = app.staticTexts["Routines"].firstMatch
+    let importButton = app.buttons["Import"]
+    XCTAssertTrue(importButton.isHittable)
+    XCTAssertGreaterThanOrEqual(importButton.frame.minY, routines.frame.maxY)
+    capture("Routines largest text")
+  }
+}

@@ -1,0 +1,145 @@
+{
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "plates.svg",
+          "name": "Inner plates",
+          "opacity": 1,
+          "blend-mode": "normal",
+          "glass": true,
+          "position": {
+            "scale": 0.9,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          },
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:1.00000,1.00000,1.00000,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "name": "Inner plates",
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.22
+      }
+    },
+    {
+      "layers": [
+        {
+          "image-name": "ends.svg",
+          "name": "Outer plates",
+          "opacity": 1,
+          "blend-mode": "normal",
+          "glass": true,
+          "position": {
+            "scale": 0.9,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          },
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.77255,0.77255,0.77255,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "name": "Outer plates",
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.22
+      }
+    },
+    {
+      "layers": [
+        {
+          "image-name": "foreground.svg",
+          "name": "Grip",
+          "glass": true,
+          "position": {
+            "scale": 0.9,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          },
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.95686,0.95686,0.95686,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "name": "Grip",
+      "specular": true,
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.45
+      },
+      "blur-material": null
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared",
+    "circles": [
+      "watchOS"
+    ]
+  },
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "srgb:0.12157,0.07059,0.08235,1.00000",
+          "srgb:0.40392,0.20000,0.16078,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.312696703292044,
+            "y": 0.9635919272833937
+          },
+          "stop": {
+            "x": 0.687303296707956,
+            "y": 0.03640807271660629
+          }
+        }
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "solid": "srgb:0.08235,0.05882,0.06667,1.00000"
+      }
+    },
+    {
+      "appearance": "tinted",
+      "value": {
+        "solid": "srgb:0.09804,0.09804,0.09804,1.00000"
+      }
+    }
+  ]
+}

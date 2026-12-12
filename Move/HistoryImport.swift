@@ -1,0 +1,431 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+// A deliberately small interchange format. Only session IDs cross the file boundary.
+struct HistoryRecord: Codable, Equatable {
+  static let byteLimit = 256 * 1024
+  struct Lift: Codable, Equatable {
+    struct SetValue: Codable, Equatable {
+      let kg: Double
+      let reps: Int
+      var target: RepTarget?
+    }
+    let name: String
+    var sets: [SetValue]
+  }
+  let id: UUID
+  let name: String
+  let started: Date
+  let ended: Date
+  let exercises: [Lift]
+
+  // Foundation's ISO 8601 strategy drops fractional seconds. Keep exact dates for
+  // duplicate detection and duration calculations while retaining readable timestamps.
+  var startedReferenceSeconds: Double?
+  var endedReferenceSeconds: Double?
+
+  static func from(_ workout: Workout) throws -> Self {
+    guard let end = workout.ended, workout.started <= end else {
+      throw DatabaseError(errorDescription: "Check the workout start and end times.")
+    }
+    return Self(
+      id: workout.id, name: workout.name,
+      started: Date(
+        timeIntervalSinceReferenceDate: floor(workout.started.timeIntervalSinceReferenceDate)),
+      ended: Date(timeIntervalSinceReferenceDate: floor(end.timeIntervalSinceReferenceDate)),
+      exercises: workout.exercises.map { lift in
+        Lift(
+          name: lift.name,
+          sets: lift.sets.map { .init(kg: $0.weight, reps: $0.reps, target: $0.target) })
+      }, startedReferenceSeconds: workout.started.timeIntervalSinceReferenceDate,
+      endedReferenceSeconds: end.timeIntervalSinceReferenceDate)
+  }
+
+  func workout() throws -> Workout {
+    func restore(_ date: Date, _ exact: Double?) throws -> Date {
+      guard let exact else { return date }
+      guard floor(exact) == floor(date.timeIntervalSinceReferenceDate) else {
+        throw DatabaseError(errorDescription: "Conflicting workout timestamps.")
+      }
+      return Date(timeIntervalSinceReferenceDate: exact)
+    }
+    let started = try restore(self.started, startedReferenceSeconds)
+    let ended = try restore(self.ended, endedReferenceSeconds)
+    try validate()
+    guard started <= ended else { throw DatabaseError(errorDescription: "Check workout dates.") }
+    return Workout(
+      id: id, name: name,
+      exercises: exercises.map { lift in
+        Exercise(
+          name: lift.name,
+          sets: lift.sets.map { Entry(weight: $0.kg, reps: $0.reps, done: true, target: $0.target) }
+        )
+      }, started: started, ended: ended)
+  }
+
+  func validate() throws {
+    func validName(_ value: String) -> Bool {
+      (1...200).contains(value.count)
+        && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && value.rangeOfCharacter(from: .controlCharacters) == nil
+    }
+    guard validName(name), started <= ended, (1...80).contains(exercises.count),
+      exercises.allSatisfy({ lift in
+        validName(lift.name) && (1...50).contains(lift.sets.count)
+          && lift.sets.allSatisfy {
+            (0...100_000).contains($0.kg) && (1...9999).contains($0.reps)
+              && ($0.target?.isValid ?? true)
+          }
+      })
+    else { throw DatabaseError(errorDescription: "Check names, dates, sets, weights and reps.") }
+  }
+}
+
+struct HistoryImport {
+  var added = 0
+  var skipped = 0
+
+  mutating func merge(_ workout: Workout, into database: Database, progress: (Int) -> Void) throws {
+    if let existing = try database.workout(id: workout.id.uuidString) {
+      guard try HistoryRecord.from(existing) == HistoryRecord.from(workout) else {
+        throw DatabaseError(errorDescription: "A different workout already uses this ID.")
+      }
+      skipped += 1
+    } else {
+      try database.insert(workout)
+      added += 1
+    }
+    if (added + skipped).isMultiple(of: 250) {
+      progress(added + skipped)
+    }
+  }
+
+  static func run(
+    file: URL, database: Database, defaultPounds: Bool = false, mapping: [String]? = nil,
+    progress: (Int) -> Void = { _ in }
+  ) throws -> Self {
+    let stream = try FileHandle(forReadingFrom: file)
+    defer { try? stream.close() }
+    var json = HistoryJSON()
+    var isJSON = false
+    var result = Self()
+    var line = Data()
+    var number = 0
+    var scanned = 0
+    var quoted = false
+    var csv: WorkoutCSV?
+    var detected = false
+    func save(_ record: HistoryRecord) throws {
+      try result.merge(record.workout(), into: database, progress: progress)
+    }
+    func consume(atEOF: Bool = false) throws {
+      try Task.checkCancellation()
+      if csv != nil && !atEOF {
+        for byte in line.dropFirst(scanned) where byte == 34 { quoted.toggle() }
+        if quoted {
+          line.append(10)
+          scanned = line.count
+          return
+        }
+      }
+      number += 1
+      scanned = 0
+      defer { line.removeAll(keepingCapacity: true) }
+      guard let text = String(data: line, encoding: .utf8) else {
+        throw DatabaseError(errorDescription: "Use UTF-8 text.")
+      }
+      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { return }
+      if !detected {
+        detected = true
+        csv = try WorkoutCSV(header: trimmed, defaultPounds: defaultPounds, mapping: mapping)
+        return
+      }
+      if let session = try csv?.append(text.trimmingCharacters(in: .newlines)) {
+        try save(session)
+      }
+    }
+    do {
+      try database.transaction {
+        var firstChunk = true
+        var formatKnown = false
+        while var chunk = try stream.read(upToCount: 65536), !chunk.isEmpty {
+          try Task.checkCancellation()
+          if firstChunk && chunk.starts(with: [0xef, 0xbb, 0xbf]) { chunk.removeFirst(3) }
+          firstChunk = false
+          if !formatKnown {
+            guard let first = chunk.first(where: { ![9, 10, 13, 32].contains($0) }) else {
+              continue
+            }
+            formatKnown = true
+            isJSON = first == 123 || first == 91
+          }
+          if isJSON {
+            try autoreleasepool { try json.read(chunk, pounds: defaultPounds, save: save) }
+            continue
+          }
+          var start = chunk.startIndex
+          for end in chunk.indices where chunk[end] == 10 {
+            line.append(chunk[start..<end])
+            guard line.count <= HistoryRecord.byteLimit else {
+              number += 1
+              throw DatabaseError(errorDescription: "Record exceeds 256 KiB.")
+            }
+            try autoreleasepool { try consume() }
+            start = end + 1
+          }
+          line.append(chunk[start...])
+          guard line.count <= HistoryRecord.byteLimit else {
+            number += 1
+            throw DatabaseError(errorDescription: "Record exceeds 256 KiB.")
+          }
+        }
+        if !line.isEmpty { try consume(atEOF: true) }
+        if let session = try json.finish() { try save(session) }
+        if let session = csv?.session() { try save(session) }
+        guard result.added + result.skipped > 0 else {
+          throw DatabaseError(errorDescription: "Empty history.")
+        }
+        try Task.checkCancellation()
+      }
+    } catch is CancellationError { throw CancellationError() } catch {
+      throw DatabaseError(
+        errorDescription:
+          "Line \(isJSON ? json.line : number): \(error.localizedDescription) No changes saved.")
+    }
+    return result
+  }
+}
+
+struct HistoryImporter: View {
+  @Environment(Store.self) private var store
+  @Environment(\.dismiss) private var dismiss
+  @State private var pounds = false
+  private enum Mode { case automatic, custom, notes }
+  @State private var mode = Mode.automatic
+  private var notes: Bool { mode == .notes }
+  @State private var columns: TableColumns?
+  @State private var keep = false
+  @State private var choosing = false
+  @State private var stage: HistoryStage?
+  @State private var job: Task<Void, Never>?
+  @State private var status = ""
+  @State private var message = ""
+  @State private var archives = [URL]()
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        if job != nil {
+          ProgressView(status)
+          Button("Stop Import", role: .destructive) { job?.cancel() }
+        } else if let columns {
+          ColumnPicker(columns: columns) { mapping in
+            self.columns = nil
+            if let mapping { run(file: columns.file, mapping: mapping) }
+          }
+        } else if let stage {
+          Section {
+            Text(stage.original.lastPathComponent)
+            NavigationLink("Review \(stage.count) workouts") { ImportReview(stage: stage) }
+            if stage.duplicates > 0 { Text("\(stage.duplicates) duplicates in file") }
+            if notes {
+              Label(
+                "Check dates, sets and weights. Apple Intelligence may make mistakes. \(stage.ignored) lines marked unparsed.",
+                systemImage: "exclamationmark.triangle")
+              if stage.ignored > 0 {
+                ShareLink(
+                  "Save Unparsed Lines", item: stage.folder.appending(path: "Unparsed Notes.txt"))
+              }
+            }
+            Toggle("Keep Original File", isOn: $keep)
+          } footer: {
+            Text(
+              "History stores workouts and sets. Keep a private copy of the source to retain other fields such as notes, distances and RPE."
+            )
+          }
+          Button("Import Workouts") { run(file: nil) }
+          Button("Discard Preview", role: .destructive) {
+            self.stage = nil
+            keep = false
+            message = ""
+          }
+        } else {
+          Section {
+            Picker("Read as", selection: $mode) {
+              Text("Table or JSON").tag(Mode.automatic)
+              Text("Map Columns").tag(Mode.custom)
+              Text("Notes").tag(Mode.notes)
+            }
+            Picker("Unlabeled weights", selection: $pounds) {
+              Text("Kilograms").tag(false)
+              Text("Pounds").tag(true)
+            }
+            Button("Choose History File", systemImage: "doc") { choosing = true }
+              .disabled(store.database == nil || store.journal.active != nil)
+          } footer: {
+            if store.journal.active != nil {
+              Text("Finish or discard your active workout before importing history.")
+            } else if mode == .custom {
+              Text(
+                "Match the columns of a delimited text file once. Move applies your choices to every row without using Apple Intelligence."
+              )
+            } else if notes {
+              Text(
+                "Read dated text, PDFs or images in small batches with Apple Intelligence on this device. Review the results before saving."
+              )
+            } else {
+              Text(
+                "Choose Move JSON, Strong, Hevy or a table with date, exercise and reps or seconds. Group rows by workout. Missing names default to Workout and missing weights and durations to zero."
+              )
+            }
+          }
+          if !archives.isEmpty {
+            Section("Original files") {
+              ForEach(archives, id: \.self) { file in
+                ShareLink(item: file) { Label(file.lastPathComponent, systemImage: "doc") }
+                  .swipeActions(allowsFullSwipe: false) {
+                    Button("Delete Copy", role: .destructive) {
+                      do {
+                        try FileManager.default.removeItem(at: file.deletingLastPathComponent())
+                        archives.removeAll { $0 == file }
+                      } catch { message = error.localizedDescription }
+                    }
+                  }
+              }
+            }
+          }
+        }
+        if !message.isEmpty { Text(message) }
+      }
+      .navigationTitle("Import History").navigationBarTitleDisplayMode(.inline)
+      .toolbar { Button("Done") { dismiss() }.disabled(job != nil) }
+      .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { result in
+        do { run(file: try result.get()) } catch { message = error.localizedDescription }
+      }
+    }
+    .task(id: store.revision) {
+      guard let url = store.database?.url else { return }
+      archives = await Task.detached {
+        let manager = FileManager.default
+        let folders =
+          (try? manager.contentsOfDirectory(
+            at: HistoryStage.archives(for: url), includingPropertiesForKeys: nil)) ?? []
+        return folders.compactMap { folder in
+          try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first
+        }
+      }.value
+    }
+    .onAppear { pounds = store.journal.pounds }
+    .interactiveDismissDisabled(job != nil)
+  }
+
+  private func run(file: URL?, mapping: [String]? = nil) {
+    guard let url = store.database?.url, job == nil else { return }
+    status = file == nil ? "Saving workouts…" : "Reading file…"
+    message = ""
+    let update: @MainActor @Sendable (String) -> Void = { status = $0 }
+    let preview = stage
+    let saveFile = keep
+    let useNotes = notes
+    let usePounds = pounds
+    job = Task {
+      defer { job = nil }
+      do {
+        if let file, mode == .custom, mapping == nil {
+          columns = try await Task.detached { try TableColumns.read(file) }.value
+        } else if let file {
+          let task = Task.detached(priority: .userInitiated) {
+            try await HistoryStage.prepare(
+              file: file, pounds: usePounds, notes: useNotes, mapping: mapping
+            ) {
+              value in
+              Task { @MainActor in update(value) }
+            }
+          }
+          stage = try await withTaskCancellationHandler {
+            try await task.value
+          } onCancel: {
+            task.cancel()
+          }
+        } else if let preview {
+          let task = Task.detached(priority: .userInitiated) {
+            try preview.commit(to: url, keepOriginal: saveFile)
+          }
+          let result = try await withTaskCancellationHandler {
+            try await task.value
+          } onCancel: {
+            task.cancel()
+          }
+          stage = nil
+          keep = false
+          store.refresh()
+          message = "Added \(result.added) workouts. Skipped \(result.skipped) duplicates."
+        }
+      } catch is CancellationError { message = "Import stopped. No changes saved." } catch {
+        message = error.localizedDescription
+      }
+    }
+  }
+}
+
+private struct ImportReview: View {
+  let stage: HistoryStage
+  @State private var rows = [SessionRow]()
+  @State private var cursors = [SessionRow]()
+  @State private var message = ""
+  @State private var selected: Workout?
+  var body: some View {
+    List {
+      if !message.isEmpty { Text(message) }
+      ForEach(rows) { row in
+        Button {
+          let url = stage.databaseURL
+          Task {
+            do {
+              selected = try await Task.detached {
+                try Database(url, reader: true).workout(id: row.id)
+              }.value
+            } catch { message = error.localizedDescription }
+          }
+        } label: {
+          VStack(alignment: .leading) {
+            Text(row.name)
+            Text("\(row.end.formatted()) · \(row.sets) sets").font(.caption).foregroundStyle(
+              .secondary)
+          }
+        }.tint(.primary)
+      }
+    }
+    .id(cursors.count)
+    .navigationTitle("Review Workouts")
+    .sheet(item: $selected) { workout in
+      NavigationStack {
+        WorkoutDetail(workout: workout, allowRepeat: false)
+          .toolbar { Button("Done") { selected = nil } }
+      }
+    }
+    .safeAreaInset(edge: .bottom) {
+      HStack {
+        Button("Previous") { cursors.removeLast() }.disabled(cursors.isEmpty)
+        Spacer()
+        Text("\(cursors.count + 1) / \((stage.count + 39) / 40)").monospacedDigit()
+        Spacer()
+        Button("Next") { if let last = rows.last { cursors.append(last) } }
+          .disabled(rows.isEmpty || (cursors.count + 1) * 40 >= stage.count)
+      }.padding().background(.bar)
+    }
+    .task(id: cursors.count) {
+      rows = []
+      let cursor = cursors.last
+      let url = stage.databaseURL
+      do {
+        let page = try await Task.detached {
+          try Database(url, reader: true).page(after: cursor)
+        }.value
+        guard !Task.isCancelled else { return }
+        rows = page
+      } catch { message = error.localizedDescription }
+    }
+  }
+}
