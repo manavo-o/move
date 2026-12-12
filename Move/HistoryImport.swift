@@ -12,6 +12,8 @@ struct HistoryRecord: Codable, Equatable {
     }
     let name: String
     var sets: [SetValue]
+    var historyName: String?
+    var historyStartReferenceSeconds: Double?
   }
   let id: UUID
   let name: String
@@ -36,7 +38,9 @@ struct HistoryRecord: Codable, Equatable {
       exercises: workout.exercises.map { lift in
         Lift(
           name: lift.name,
-          sets: lift.sets.map { .init(kg: $0.weight, reps: $0.reps, target: $0.target) })
+          sets: lift.sets.map { .init(kg: $0.weight, reps: $0.reps, target: $0.target) },
+          historyName: lift.historyName,
+          historyStartReferenceSeconds: lift.historyStart?.timeIntervalSinceReferenceDate)
       }, startedReferenceSeconds: workout.started.timeIntervalSinceReferenceDate,
       endedReferenceSeconds: end.timeIntervalSinceReferenceDate)
   }
@@ -58,7 +62,12 @@ struct HistoryRecord: Codable, Equatable {
       exercises: exercises.map { lift in
         Exercise(
           name: lift.name,
-          sets: lift.sets.map { Entry(weight: $0.kg, reps: $0.reps, done: true, target: $0.target) }
+          sets: lift.sets.map {
+            Entry(weight: $0.kg, reps: $0.reps, done: true, target: $0.target)
+          },
+          historyName: lift.historyName,
+          historyStart: lift.historyStartReferenceSeconds.map(
+            Date.init(timeIntervalSinceReferenceDate:))
         )
       }, started: started, ended: ended)
   }
@@ -71,7 +80,8 @@ struct HistoryRecord: Codable, Equatable {
     }
     guard validName(name), started <= ended, (1...80).contains(exercises.count),
       exercises.allSatisfy({ lift in
-        validName(lift.name) && (1...50).contains(lift.sets.count)
+        validName(lift.name) && (lift.historyName.map(validName) ?? true)
+          && (1...50).contains(lift.sets.count)
           && lift.sets.allSatisfy {
             (0...100_000).contains($0.kg) && (1...9999).contains($0.reps)
               && ($0.target?.isValid ?? true)

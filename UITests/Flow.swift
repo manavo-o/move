@@ -418,3 +418,37 @@ extension Flow {
     capture("Routines largest text")
   }
 }
+
+extension Flow {
+  @MainActor func testEditExerciseName() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.staticTexts["Upper Body"].firstMatch.tap()
+    app.buttons["Options for Bench Press"].firstMatch.tap()
+    app.buttons["Edit Name"].tap()
+    let field = app.textFields["Exercise name"].firstMatch
+    XCTAssertTrue(field.waitForExistence(timeout: 4))
+    XCTAssertFalse(app.buttons["Apply"].isEnabled)
+    field.typeText(" Test")
+    app.buttons["Same exercise"].tap()
+    app.buttons["Apply"].tap()
+    let renamed = app.buttons["Options for Bench Press Test"].firstMatch
+    XCTAssertTrue(renamed.waitForExistence(timeout: 4))
+    app.buttons["Save"].tap()
+    XCTAssertTrue(app.buttons["Save"].waitForNonExistence(timeout: 4))
+    app.staticTexts["Upper Body"].firstMatch.tap()
+    XCTAssertTrue(renamed.waitForExistence(timeout: 4))
+    renamed.tap()
+    app.buttons["Edit Name"].tap()
+    field.typeText(" Two")
+    app.buttons["New exercise"].tap()
+    app.buttons["Apply"].tap()
+    XCTAssertTrue(app.buttons["Options for Bench Press Test Two"].waitForExistence(timeout: 4))
+    app.buttons["Cancel"].tap()
+    XCTAssertTrue(app.buttons["Save"].waitForNonExistence(timeout: 4))
+    app.staticTexts["Upper Body"].firstMatch.tap()
+    XCTAssertTrue(renamed.waitForExistence(timeout: 4))
+  }
+}

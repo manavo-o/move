@@ -39,6 +39,25 @@ struct Exercise: Codable, Identifiable {
   var id = UUID()
   var name: String
   var sets = (0..<3).map { _ in Entry() }
+  // Keep the original lift index across routine-local display name edits.
+  var historyName: String?
+  var historyStart: Date?
+  var historyKey: String { historyName ?? name }
+  var timed: Bool { historyKey.localizedCaseInsensitiveContains("plank") }
+
+  mutating func editName(_ newName: String, keepingHistory: Bool, now: Date = .now) {
+    let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed != name else { return }
+    if keepingHistory {
+      historyName = historyKey == trimmed ? nil : historyKey
+    } else {
+      id = UUID()
+      historyName = nil
+      historyStart = now
+    }
+    name = trimmed
+  }
+
   var completed: [Entry] { sets.filter(\.done) }
 }
 
@@ -194,5 +213,20 @@ struct Journal: Codable {
   func start(_ routine: Workout) {
     if journal.active == nil { journal.active = routine.fresh() }
     presenting = true
+  }
+}
+
+struct PreviousSets {
+  let date: Date
+  let sets: [Entry]
+
+  init(session: Workout, key: String) {
+    date = session.ended ?? session.started
+    sets = session.exercises.filter { $0.historyKey == key }.flatMap(\.sets)
+  }
+
+  func entries(for exercise: Exercise) -> [Entry] {
+    if let start = exercise.historyStart, date < start { return [] }
+    return sets
   }
 }

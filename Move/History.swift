@@ -125,7 +125,7 @@ struct WorkoutDetail: View {
                   format: .number.precision(.fractionLength(0...2)))
                 Text(store.journal.unit + " ×")
               }
-              Text("\(entry.reps) " + (exercise.name.contains("Plank") ? "sec" : "reps"))
+              Text("\(entry.reps) " + (exercise.timed ? "sec" : "reps"))
             }
           }
         }
@@ -207,7 +207,7 @@ struct StrengthChart: View {
 
   var body: some View {
     let useReps = reps ?? false
-    let unit = useReps ? (name.contains("Plank") ? "sec" : "reps") : journal.unit
+    let unit = useReps ? (name.localizedCaseInsensitiveContains("plank") ? "sec" : "reps") : journal.unit
     let scale = useReps ? 1.0 : journal.scale
     let current =
       selection.flatMap { date in
@@ -216,7 +216,7 @@ struct StrengthChart: View {
     VStack(spacing: 12) {
       Picker("Metric", selection: Binding(get: { useReps }, set: { reps = $0 })) {
         Text("Best weight").tag(false)
-        Text(name.contains("Plank") ? "Most seconds" : "Most reps").tag(true)
+        Text(name.localizedCaseInsensitiveContains("plank") ? "Most seconds" : "Most reps").tag(true)
       }.pickerStyle(.segmented)
       Picker("Period", selection: $days) {
         Text("1M").tag(30)

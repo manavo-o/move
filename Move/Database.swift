@@ -49,6 +49,10 @@ final class Database {
           ended REAL, weight REAL, reps INTEGER, sets INTEGER, PRIMARY KEY(sessionID,name)
       );
       CREATE INDEX IF NOT EXISTS series ON lift(name,ended,weight,reps);
+      CREATE TABLE IF NOT EXISTS liftAlias(
+          sessionID TEXT REFERENCES session(id) ON DELETE CASCADE, name TEXT NOT NULL,
+          PRIMARY KEY(sessionID,name)
+      );
       CREATE TABLE IF NOT EXISTS totals(name TEXT PRIMARY KEY, sets INTEGER);
       CREATE TRIGGER IF NOT EXISTS accumulate AFTER INSERT ON lift BEGIN
           INSERT INTO totals VALUES(NEW.name,NEW.sets)
@@ -148,7 +152,10 @@ final class Database {
         id, workout.name, time,
         String(workout.exercises.count), String(workout.completed.count), try json(workout),
       ])
-    for (name, exercises) in Dictionary(grouping: workout.exercises, by: \.name) {
+    for lift in workout.exercises where lift.historyName != nil {
+      try query("INSERT OR IGNORE INTO liftAlias VALUES(?,?)", [id, lift.name])
+    }
+    for (name, exercises) in Dictionary(grouping: workout.exercises, by: \.historyKey) {
       let sets = exercises.flatMap(\.completed)
       guard !sets.isEmpty else { continue }
       try query(
@@ -198,6 +205,7 @@ final class Database {
           """
           INSERT INTO main.session SELECT p.* FROM preview.session p
             WHERE NOT EXISTS (SELECT 1 FROM main.session s WHERE s.id=p.id);
+          INSERT OR IGNORE INTO main.liftAlias SELECT * FROM preview.liftAlias;
           INSERT INTO main.lift SELECT p.* FROM preview.lift p
             WHERE NOT EXISTS (SELECT 1 FROM main.lift l WHERE l.sessionID=p.sessionID AND l.name=p.name);
           """)
@@ -228,9 +236,11 @@ final class Database {
         """
         (instr(lower(session.name),lower(?)) > 0 OR EXISTS (
           SELECT 1 FROM lift WHERE sessionID=session.id AND instr(lower(lift.name),lower(?)) > 0
+        ) OR EXISTS (
+          SELECT 1 FROM liftAlias WHERE sessionID=session.id AND instr(lower(liftAlias.name),lower(?)) > 0
         ))
         """)
-      args += [term, term]
+      args += [term, term, term]
     }
     let filter = conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
     try query(

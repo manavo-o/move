@@ -515,3 +515,52 @@ extension JournalTests {
     XCTAssertEqual(legacy.reps, 6)
   }
 }
+
+extension JournalTests {
+  func testExerciseNameSuggestions() {
+    XCTAssertEqual(ExerciseNameSuggestion.local(from: "Push-Up", to: "push up"), true)
+    XCTAssertEqual(ExerciseNameSuggestion.local(from: "Romanian Deadlift", to: "RDL"), true)
+    XCTAssertEqual(ExerciseNameSuggestion.local(from: "Bench Press", to: "Incline Bench Press"), false)
+    XCTAssertNil(ExerciseNameSuggestion.local(from: "Squat", to: "Custom movement"))
+  }
+
+  func testRoutineNameEditHistory() throws {
+    let db = try temporaryDatabase()
+    let set = Entry(weight: 20, reps: 30, done: true, target: .init(lower: 25, upper: 35))
+    var exercise = Exercise(name: "Plank", sets: [set])
+    let id = exercise.id
+    let date = Date.now
+    let old = Workout(name: "A", exercises: [exercise], started: date, ended: date)
+    try db.insert(old)
+    exercise.editName(" Core Hold ", keepingHistory: true)
+    exercise.editName("Hold", keepingHistory: true)
+    XCTAssertTrue(exercise.timed)
+    XCTAssertEqual(exercise.id, id)
+    XCTAssertEqual(exercise.historyKey, "Plank")
+    XCTAssertEqual(PreviousSets(session: old, key: exercise.historyKey).entries(for: exercise), [set])
+    let recent = Workout(name: "B", exercises: [exercise], started: date, ended: date.addingTimeInterval(1))
+    try db.insert(recent)
+    XCTAssertEqual(try db.workout(lift: "Plank")?.id, recent.id)
+    XCTAssertEqual(try db.totals(), ["Plank": 2])
+    XCTAssertEqual(try db.page(matching: "Hold").map(\.id), [recent.id.uuidString])
+    XCTAssertEqual(try HistoryRecord.from(recent).workout().exercises.first?.historyKey, "Plank")
+    let restored = try temporaryDatabase()
+    _ = try restored.mergePreview(db.url) { _, _ in false }
+    XCTAssertEqual(try restored.page(matching: "Hold").first?.id, recent.id.uuidString)
+    XCTAssertEqual(try restored.totals(), ["Plank": 2])
+    exercise.editName("Squat", keepingHistory: false, now: date.addingTimeInterval(2))
+    XCTAssertNotEqual(exercise.id, id)
+    XCTAssertFalse(exercise.timed)
+    XCTAssertEqual(exercise.historyKey, "Squat")
+    XCTAssertEqual(exercise.sets, [set])
+    var other = Workout(name: "C", exercises: [exercise], started: date, ended: date)
+    XCTAssertTrue(PreviousSets(session: other, key: "Squat").entries(for: exercise).isEmpty)
+    other.ended = date.addingTimeInterval(3)
+    exercise.editName("Back Squat", keepingHistory: true)
+    XCTAssertEqual(PreviousSets(session: other, key: "Squat").entries(for: exercise), [set])
+    let fresh = other.fresh().exercises[0]
+    XCTAssertEqual(fresh.historyStart, exercise.historyStart)
+    XCTAssertEqual(fresh.sets.first?.goal, set.goal)
+    XCTAssertEqual(fresh.sets.first?.weight, 0)
+  }
+}
