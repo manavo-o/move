@@ -100,6 +100,8 @@ struct Today: View {
   @State private var settings = false
   @State private var deleting: Workout?
   @State private var workouts = [SessionRow]()
+  @AppStorage("haptics") private var haptics = true
+  @State private var scheduleCardHeld = false
   @State private var editingSchedule = false
   @State private var draft: Workout?
   @State private var importing = false
@@ -126,7 +128,11 @@ struct Today: View {
             feature(journal.active ?? next?.workout ?? fallback, scheduled: next?.date)
           }
           .contentShape(.rect(cornerRadius: 26))
-          .onLongPressGesture { editingSchedule = true }
+          .onLongPressGesture {
+            scheduleCardHeld.toggle()
+            editingSchedule = true
+          }
+          .sensoryFeedback(.impact(weight: .medium), trigger: scheduleCardHeld) { _, _ in haptics }
           .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }
         Section {
