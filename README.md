@@ -5,7 +5,7 @@ Open Move.xcodeproj in Xcode 27.2 and run the Move scheme on an iPhone with iOS 
 ## Using Move
 
 - Start the featured routine or use + for an empty workout. Tap a routine to customize its sets, add exercises, or start it. Swipe left on a routine or history entry, tap Delete, then confirm.
-- Hold **Weekly Goal**, **Up Next**, or a routine and choose **Edit Schedule**. Pick a routine for each training day, then save. Dots mark scheduled days. Leave every day on Rest to restore automatic suggestions.
+- Hold the **Up Next** or **In Progress** card to open **Weekly Schedule** directly. You can also hold **Weekly Goal** or a routine and choose **Edit Schedule**. Pick a routine for each training day, then save. Dots mark scheduled days. Leave every day on Rest to restore automatic suggestions.
 - Removing an exercise or deleting its final set asks for confirmation.
 - Search by exercise, word fragment, or alias such as RDL. Tap a suggestion or press Search to accept the first result. Unmatched names can be added as custom exercises.
 - In a routine, tap a set’s target to choose a fixed count or a range. **Apply to All Sets** updates the entire exercise. New strength exercises start at 8–12 reps. Existing counts stay fixed until changed. Plank targets use seconds.
@@ -169,10 +169,10 @@ The renderer is an offline development tool and is excluded from the iOS targets
 
 ## Personal iPhone renewal
 
-On the configured signing Mac, the per-user LaunchAgent `local.movejournal.refresh` runs at login and every two hours at 15 minutes past even hours. It uses the paired iPhone over Wi-Fi or USB and the Apple account in Xcode. Leave the Mac signed in and regularly bring both devices online together. Unlock the iPhone if deployment needs it. Screen mirroring is optional.
+On the signing Mac, two LaunchAgents check their paired iPhones at login and every two hours. `local.movejournal.refresh` checks at 15 minutes past even hours and `local.movejournal.refresh.ganesh` at 30 minutes past. Both install updates and renew signing over Wi-Fi or USB using the Apple account in Xcode. Keep the Mac signed in and bring each iPhone onto the same Wi-Fi regularly. Unlock the phone if deployment needs it. Screen mirroring is optional.
 
 For a release, increase `CURRENT_PROJECT_VERSION` in project.yml, update `MARKETING_VERSION` if needed, run `xcodegen generate`, and commit the generated project and app sources to local `main`. The job builds a newer version from that commit on its next successful check. It ignores uncommitted changes, other branches, and commits with the same version and build. It never pulls remote changes. Keep the existing bundle IDs and signing team.
 
 The job saves the installed release source under `~/Library/Application Support/MoveSigning/Releases` and renews when either profile has three days or less left. It verifies the signed app and rest extension before installing in place. A failed install is retried on later checks. If a new build fails when renewal is due, the job retries with the saved release. It skips removed apps and refuses to downgrade a newer installation.
 
-Check `refresh.log`, `build.log`, and `installed.json` under `~/Library/Application Support/MoveSigning` for status and the earliest expiry in UTC. To check immediately, run `launchctl kickstart gui/$(id -u)/local.movejournal.refresh`. The installed copy of Scripts/refresh_move.py runs independently of working-tree edits. Free signing still expires if the Mac cannot sign and reach the phone in time.
+The first phone stores its files in `~/Library/Application Support/MoveSigning` and the second uses the `Ganesh` subfolder. Check `refresh.log`, `build.log`, and `installed.json` for status and the earliest expiry in UTC. To check immediately, run `launchctl kickstart gui/$(id -u)/local.movejournal.refresh` or `launchctl kickstart gui/$(id -u)/local.movejournal.refresh.ganesh`. The installed copy of Scripts/refresh_move.py runs independently of working-tree edits. Free signing still expires if the Mac cannot sign and reach the phone in time.

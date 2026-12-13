@@ -125,7 +125,8 @@ struct Today: View {
             let next = journal.scheduledWorkout(from: time.date, sessions: workouts)
             feature(journal.active ?? next?.workout ?? fallback, scheduled: next?.date)
           }
-          .contextMenu { scheduleAction }
+          .contentShape(.rect(cornerRadius: 26))
+          .onLongPressGesture { editingSchedule = true }
           .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }
         Section {
