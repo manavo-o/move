@@ -133,3 +133,13 @@ clang++ -std=c++17 -O3 Artwork/render.cpp -o /tmp/move-render
 ```
 
 The renderer is an offline development tool and is excluded from the iOS targets.
+
+## Personal iPhone renewal
+
+On the configured signing Mac, the per-user LaunchAgent `local.movejournal.refresh` runs at login and every two hours at 15 minutes past even hours. It uses the paired iPhone over Wi-Fi or USB and the Apple account in Xcode. Leave the Mac signed in and regularly bring both devices online together. Unlock the iPhone if deployment needs it. Screen mirroring is optional.
+
+For a release, increase `CURRENT_PROJECT_VERSION` in project.yml, update `MARKETING_VERSION` if needed, run `xcodegen generate`, and commit the generated project and app sources to local `main`. The job builds a newer version from that commit on its next successful check. It ignores uncommitted changes, other branches, and commits with the same version and build. It never pulls remote changes. Keep the existing bundle IDs and signing team.
+
+The job saves the installed release source under `~/Library/Application Support/MoveSigning/Releases` and renews when either profile has three days or less left. It verifies the signed app and rest extension before installing in place. A failed install is retried on later checks. If a new build fails when renewal is due, the job retries with the saved release. It skips removed apps and refuses to downgrade a newer installation.
+
+Check `refresh.log`, `build.log`, and `installed.json` under `~/Library/Application Support/MoveSigning` for status and the earliest expiry in UTC. To check immediately, run `launchctl kickstart gui/$(id -u)/local.movejournal.refresh`. The installed copy of Scripts/refresh_move.py runs independently of working-tree edits. Free signing still expires if the Mac cannot sign and reach the phone in time.
