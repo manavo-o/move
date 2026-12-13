@@ -1,18 +1,20 @@
+import Observation
 import FoundationModels
 import XCTest
 
 @testable import Move
 
 final class JournalTests: XCTestCase {
-  func testRecoveryAndFinish() throws {
+  @MainActor func testRecoveryAndFinish() async throws {
     let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite")) }
     let store = Store(url: url)
     store.start(store.journal.routines[0])
     store.journal.active?.exercises[0].sets[0] = Entry(weight: 30, reps: 10, done: true)
+    await store.flushActive()
     let reloaded = Store(url: url)
     XCTAssertEqual(reloaded.journal.active?.completed.count, 1)
-    reloaded.finish()
+    await reloaded.finish()
     let reopened = Store(url: url)
     let saved = reopened.journal
     let last = try reopened.database?.workout(lift: "Squat")
@@ -603,11 +605,12 @@ extension JournalTests {
     let workout = try XCTUnwrap(store.journal.active)
     store.journal.active?.exercises[0].sets[0].toggleCompletion()
     let end = workout.started.addingTimeInterval(480)
-    store.finish(at: end)
+    await store.finish(at: end)
     do {
       try await HealthExport.drain(store) { _, _, _ in throw CancellationError() }
       XCTFail("Expected a failed export")
     } catch is CancellationError {}
+    await store.flushActive()
     let reopened = Store(url: url)
     XCTAssertEqual(reopened.journal.healthQueue, [workout.id])
     var sent = [UUID]()
@@ -618,10 +621,11 @@ extension JournalTests {
     }
     try await HealthExport.drain(reopened) { id, _, _ in sent.append(id) }
     XCTAssertEqual(sent, [workout.id])
+    await reopened.flushActive()
     XCTAssertEqual(Store(url: url).journal.healthQueue, [])
   }
 
-  func testHistoryReplacementAndHealthQueue() throws {
+  @MainActor func testHistoryReplacementAndHealthQueue() async throws {
     let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite")) }
     let store = Store(url: url)
@@ -629,19 +633,22 @@ extension JournalTests {
     store.journal.healthQueue = []
     store.start(store.journal.routines[0])
     store.journal.active?.exercises[0].sets[0] = Entry(weight: 42, reps: 8, done: true)
-    store.finish(at: Date.now.addingTimeInterval(120))
+    await store.finish(at: Date.now.addingTimeInterval(120))
     let db = try XCTUnwrap(store.database)
     var workout = try XCTUnwrap(db.workout(lift: "Squat"))
     store.start(store.journal.routines[1])
     let active = store.journal.active?.id
     workout.name = "Corrected"
     workout.exercises = [Exercise(name: "Row", sets: [Entry(weight: 10, reps: 12, done: true)])]
-    try store.replaceSession(workout)
+    try await store.replaceSession(workout)
     XCTAssertEqual(store.totals, ["Row": 1])
     XCTAssertEqual(try db.page(matching: "Corrected").count, 1)
     XCTAssertNil(try db.workout(lift: "Squat"))
     workout.exercises[0].sets[0].reps = 0
-    XCTAssertThrowsError(try store.replaceSession(workout))
+    do {
+      try await store.replaceSession(workout)
+      XCTFail("Invalid session accepted")
+    } catch {}
     let reopened = Store(url: url)
     XCTAssertEqual(reopened.journal.active?.id, active)
     XCTAssertEqual(reopened.journal.healthQueue, [workout.id])
@@ -657,5 +664,97 @@ extension JournalTests {
     let names = Array(Substitutions.candidates(for: original, known: [:], query: "").prefix(24))
     let choice = await Substitutions.suggestion(for: original, from: names)
     XCTAssertTrue(names.contains(try XCTUnwrap(choice)))
+  }
+}
+
+extension JournalTests {
+  @MainActor func testLiveEditsDrainBeforeStateChanges() async throws {
+    let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appending(path: "journal")
+    let store = Store(url: url)
+    store.start(.routine("Workout", ["Row"]))
+    var workout = try XCTUnwrap(store.journal.active)
+    for value in 1...100 {
+      workout.exercises[0].sets[0] = Entry(weight: Double(value), reps: 5, done: true)
+      store.updateActive(workout)
+    }
+    await store.flushActive()
+    XCTAssertEqual(Store(url: url).journal.active?.volume, 500)
+    workout.name = "Final name"
+    store.updateActive(workout)
+    store.journal.goal = 6
+    store.updateActive(workout)
+    await store.finish()
+    store.updateActive(workout)
+    let reopened = Store(url: url)
+    XCTAssertEqual(reopened.journal.goal, 6)
+    XCTAssertNil(reopened.journal.active)
+    XCTAssertEqual(reopened.latest?.name, "Final name")
+    XCTAssertEqual(try reopened.database?.workout(lift: "Row")?.volume, 500)
+    store.start(workout)
+    store.updateActive(try XCTUnwrap(store.journal.active))
+    store.journal.active = nil
+    await store.flushActive()
+    XCTAssertNil(Store(url: url).journal.active)
+  }
+
+  func testPreviousGroupsSharedSessionsAndPreservesSetOrder() throws {
+    let db = try temporaryDatabase()
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    let first = Entry(weight: 30, reps: 8, done: true)
+    let second = Entry(weight: 20, reps: 12, done: true)
+    let original = Workout(name: "Original", exercises: [
+      Exercise(name: "Row", sets: [first]), Exercise(name: "Press", sets: [second]),
+      Exercise(name: "Squat", sets: [first]),
+    ], ended: date)
+    let recent = Workout(name: "Other", exercises: [
+      Exercise(name: "Row", sets: [first]), Exercise(name: "Press", sets: [first]),
+      Exercise(name: "Cable Row", sets: [second], historyName: "Row"),
+    ], ended: date.addingTimeInterval(60))
+    try db.insert(original)
+    try db.insert(recent)
+    let (last, results) = try db.previous(routine: "Original", lifts: ["Row", "Press", "Squat", "New"])
+    XCTAssertEqual(last?.id, original.id)
+    XCTAssertEqual(results["Row"]?.sets, [first, second])
+    XCTAssertEqual(results["Press"]?.date, recent.ended)
+    XCTAssertEqual(results["Squat"]?.date, original.ended)
+    XCTAssertNil(results["New"])
+    XCTAssertEqual(try db.latest()?.id, recent.id.uuidString)
+    XCTAssertEqual(try db.totals()["Row"], 3)
+  }
+}
+
+extension JournalTests {
+  @MainActor func testJournalIsolationDuringEditing() async throws {
+    let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite")) }
+    let store = Store(url: url)
+    store.start(store.journal.routines[0])
+    let notification = expectation(description: "Journal updated after minimizing")
+    withObservationTracking {
+      _ = store.journal.active
+    } onChange: {
+      MainActor.assumeIsolated {
+        XCTAssertFalse(store.presenting)
+        notification.fulfill()
+      }
+    }
+    var workout = try XCTUnwrap(store.journal.active)
+    workout.exercises[0].sets[0].weight = 87
+    store.updateActive(workout)
+    store.presenting = false
+    await fulfillment(of: [notification], timeout: 1)
+    let saved = try await store.perform { database in
+      XCTAssertFalse(Thread.isMainThread)
+      return try database.load()
+    }
+    XCTAssertEqual(saved?.active?.exercises[0].sets[0].weight, 87)
+  }
+
+  func testCSVByteScanner() throws {
+    let line = " ,\"💪, café\",\"a\"\"b\",\u{a0}row\u{a0},"
+    XCTAssertEqual(try WorkoutCSV.fields(line, delimiter: ","), ["", "💪, café", "a\"b", "row", ""])
+    XCTAssertThrowsError(try WorkoutCSV.fields("first,\"open", delimiter: ","))
   }
 }

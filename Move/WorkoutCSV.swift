@@ -7,19 +7,23 @@ final class WorkoutCSV {
   let hevy: Bool
   let pounds: Bool
   let formats: [DateFormatter]
-  private var lastDate: (String, Date)?
+  private let requiredFields: Int
+  private let weightIndex: Int?
+  private var dates = [String: Date]()
   private var preferredFormat: DateFormatter?
 
   private func parseDate(_ text: String) -> Date? {
-    if let (key, date) = lastDate, key == text { return date }
+    if let date = dates[text] { return date }
     if let date = preferredFormat?.date(from: text) {
-      lastDate = (text, date)
+      if dates.count >= 64 { dates.removeAll(keepingCapacity: true) }
+      if text.utf8.count <= 64 { dates[text] = date }
       return date
     }
     for format in formats where format !== preferredFormat {
       if let date = format.date(from: text) {
         preferredFormat = format
-        lastDate = (text, date)
+        dates.removeAll(keepingCapacity: true)
+        if text.utf8.count <= 64 { dates[text] = date }
         return date
       }
     }
@@ -34,27 +38,46 @@ final class WorkoutCSV {
   private var title = ""
 
   static func fields(_ line: String, delimiter: Character) throws -> [String] {
+    guard let separator = delimiter.asciiValue else {
+      throw DatabaseError(errorDescription: "Unsupported CSV delimiter.")
+    }
+    var bytes = Array(line.utf8)
+    var values = [String]()
+    values.reserveCapacity(10)
+    var start = 0
+    var output = 0
     var quoted = false
-    var values = [""]
-    var chars = line.makeIterator()
-    var next = chars.next()
-    while let char = next {
-      next = chars.next()
-      if char == "\"" {
-        if quoted && next == "\"" {
-          values[values.count - 1].append(char)
-          next = chars.next()
+    var index = 0
+    while index < bytes.count {
+      let byte = bytes[index]
+      index += 1
+      if byte == 34 {
+        if quoted && index < bytes.count && bytes[index] == 34 {
+          index += 1
         } else {
           quoted.toggle()
+          continue
         }
-      } else if char == delimiter && !quoted {
-        values.append("")
-      } else {
-        values[values.count - 1].append(char)
+      } else if byte == separator && !quoted {
+        values.append(field(bytes[start..<output]))
+        start = output
+        continue
       }
+      if output != index - 1 { bytes[output] = byte }
+      output += 1
     }
     guard !quoted else { throw DatabaseError(errorDescription: "Unclosed CSV quote.") }
-    return values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    values.append(field(bytes[start..<output]))
+    return values
+  }
+
+  private static func field(_ bytes: ArraySlice<UInt8>) -> String {
+    guard let first = bytes.first, let last = bytes.last else { return "" }
+    let text = String(decoding: bytes, as: UTF8.self)
+    if first <= 32 || last <= 32 || first >= 128 || last >= 128 {
+      return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return text
   }
 
   static func separator(_ header: String) -> Character {
@@ -93,6 +116,7 @@ final class WorkoutCSV {
       map[key] = index
     }
     columns = map
+    requiredFields = (map.values.max() ?? 0) + 1
     hevy = isHevy
     let weights = ["weightkg", "weightlbs", "weightlb", "weight"].filter { map[$0] != nil }
     guard map["date"] != nil, map["exercisename"] != nil,
@@ -101,6 +125,7 @@ final class WorkoutCSV {
       throw DatabaseError(
         errorDescription: "Use date, exercise and reps or seconds columns, or try Read as Notes.")
     }
+    weightIndex = weights.first.flatMap { map[$0] }
     pounds =
       weights.first == "weight"
       ? defaultPounds : weights.first == "weightlb" || weights.first == "weightlbs"
@@ -136,7 +161,7 @@ final class WorkoutCSV {
     let invalid = DatabaseError(
       errorDescription:
         "Check CSV dates, duration, weight and reps. Only strength and timed sets are supported.")
-    guard fields.count > (columns.values.max() ?? 0) else { throw invalid }
+    guard fields.count >= requiredFields else { throw invalid }
     func value(_ key: String) -> String { columns[key].map { fields[$0] } ?? "" }
     let name = value("workoutname").isEmpty ? "Workout" : value("workoutname")
     let date = value("date")
@@ -169,13 +194,12 @@ final class WorkoutCSV {
       }
     }
     let exercise = value("exercisename")
-    let raw =
-      ["weightkg", "weightlbs", "weightlb", "weight"].map(value).first { !$0.isEmpty } ?? "0"
-    let weight = delimiter == "," ? raw : raw.replacingOccurrences(of: ",", with: ".")
+    let raw = weightIndex.map { fields[$0] } ?? ""
+    let weight = delimiter == "," || !raw.contains(",") ? raw : raw.replacingOccurrences(of: ",", with: ".")
     let reps = value("reps")
     let timed = value("seconds")
     let amount = reps.isEmpty || Double(reps) == 0 ? timed : reps
-    guard let kg = Double(weight), (0...100_000).contains(kg), let count = Double(amount),
+    guard let kg = Double(weight.isEmpty ? "0" : weight), (0...100_000).contains(kg), let count = Double(amount),
       (1...9999).contains(count),
       count.rounded() == count
     else { throw invalid }

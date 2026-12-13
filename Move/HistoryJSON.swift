@@ -76,20 +76,23 @@ struct HistoryJSON {
             object["exercises"] == nil
           else { throw invalid }
           native = false
-          let names = object.keys.sorted()
           if keys == nil {
+            let names = object.keys.sorted()
             keys = names
             table = try WorkoutCSV(header: names.joined(separator: "\t"), defaultPounds: pounds)
           }
-          guard names == keys else {
+          guard let names = keys, names.count == object.count else {
             throw DatabaseError(errorDescription: "Inconsistent JSON columns.")
           }
           let values = try names.map { key -> String in
-            if let value = object[key] as? String { return value }
-            if let number = object[key] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            guard let field = object[key] else {
+              throw DatabaseError(errorDescription: "Inconsistent JSON columns.")
+            }
+            if let value = field as? String { return value }
+            if let number = field as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
               return number.stringValue
             }
-            if object[key] is NSNull { return "" }
+            if field is NSNull { return "" }
             throw invalid
           }
           if let record = try table?.append(fields: values) { try save(record) }

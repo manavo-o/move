@@ -71,6 +71,36 @@ The app opts into ProMotion refresh rates. iOS schedules the display. Rest uses 
 
 Run Product > Test to exercise persistence, weekly boundaries, import parsing, and the simulator logging flow. Test the on-device model with Apple Intelligence enabled. Check rest controls on a real device with Live Activities enabled. A stale Live Activity can remain visible after the countdown until iOS dismisses it or the app ends it.
 
+### Performance checks
+
+Run the optimized storage and search benchmark on a Mac from the project root.
+
+```sh
+build=$(mktemp -d)
+swiftc -O Move/{Catalog,ExerciseIndex,Store,Database}.swift Scripts/Benchmark.swift -o "$build/benchmark"
+"$build/benchmark"
+```
+
+Compare several runs on the same idle machine. Reopening a warm journal excludes UI launch. Edit submission measures the caller’s time during a burst. The benchmark times the remaining writes separately and checks the last edit after reopening. Move coalesces consecutive journal changes on a serial queue. A read or transaction closes the current batch. Finishing a workout saves history and journal state together before dismissal. Leaving the active scene requests background time for pending saves. An abrupt process kill can lose changes still in flight.
+
+Run `bash Scripts/ImportBenchmark/run.sh` with Xcode and Rust installed to compare the Swift and Rust CSV scanners. Both optimized executables use the app’s import and SQLite code. Each run imports 100,000 quoted CSV rows into a fresh database and verifies 10,000 sessions. Fixture creation and verification are outside the timed interval. The script builds the Rust library in a temporary directory. The iOS app has no Rust dependency.
+
+For simulator profiling, set `id` to a booted simulator UDID and run each measurement on an idle machine. The launch test measures repeated process launches with warm system caches. Use Instruments’ App Launch template on a freshly booted phone for cold launch.
+
+```sh
+xcodebuild test -scheme Move -destination "platform=iOS Simulator,id=$id" -parallel-testing-enabled NO -only-testing:MoveUITests/Performance SWIFT_OPTIMIZATION_LEVEL=-O
+frames="$(xcrun simctl get_app_container "$id" com.movejournal.Move data)/tmp/workout-frames.json"
+python3 - "$frames" <<'PY'
+import json, statistics, sys
+with open(sys.argv[1]) as stream:
+    intervals = sorted(json.load(stream))
+print("Display link intervals in ms", len(intervals), statistics.median(intervals), intervals[int(len(intervals)*0.95)], max(intervals))
+print("Intervals over 1.5 times the 120 Hz budget", sum(value > 12.5 for value in intervals))
+PY
+```
+
+The debug-only display link samples the workout sheet from presentation to minimization, including idle time, set completion, undo, rest and scrolling. Its callbacks measure scheduling cadence. Confirm actual presentation hitches with Animation Hitches on a physical ProMotion iPhone at 120 Hz, where one frame has 8.33 ms. At 60 Hz the expected interval is 16.67 ms.
+
 ## Live iPhone access over MCP
 
 Use a trusted Mac on the same IPv4 Wi-Fi network as your iPhone. The Python companion runs over stdio. Move opens a listener only during a sharing session.

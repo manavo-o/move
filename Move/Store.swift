@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import Synchronization
 
 struct RepTarget: Codable, Equatable {
   var lower: Int
@@ -34,7 +35,7 @@ struct Entry: Codable, Identifiable, Equatable {
   }
 }
 
-struct Exercise: Codable, Identifiable {
+struct Exercise: Codable, Identifiable, Equatable {
   var id = UUID()
   var name: String
   var sets = (0..<3).map { _ in Entry() }
@@ -66,7 +67,14 @@ struct Workout: Codable, Identifiable {
   var started = Date.now
   var ended: Date?
   var completed: [Entry] { exercises.flatMap(\.completed) }
-  var volume: Double { completed.reduce(0) { $0 + $1.weight * Double($1.reps) } }
+  var completedCount: Int {
+    exercises.reduce(0) { $0 + $1.sets.count(where: \.done) }
+  }
+  var volume: Double {
+    exercises.reduce(0.0) { total, exercise in
+      exercise.sets.reduce(total) { $1.done ? $0 + $1.weight * Double($1.reps) : $0 }
+    }
+  }
   var duration: Int { Int((ended ?? .now).timeIntervalSince(started)) }
   func fresh(at date: Date = .now) -> Self {
     var copy = self
@@ -84,19 +92,25 @@ struct Workout: Codable, Identifiable {
 }
 
 struct Journal: Codable {
-  var routines = [
-    Workout.routine(
-      "Full Body", ["Squat", "Bench Press", "Dumbbell Row", "Shoulder Press", "Romanian Deadlift"]),
-    Workout.routine(
-      "Upper Body",
-      [
-        "Bench Press", "Lat Pulldown", "Shoulder Press", "Dumbbell Row", "Biceps Curl",
-        "Triceps Pushdown",
-      ]),
-    Workout.routine(
-      "Lower Body", ["Squat", "Leg Press", "Romanian Deadlift", "Reverse Lunge", "Glute Bridge"]),
-    Workout.routine("Bodyweight", ["Push-Up", "Squat", "Reverse Lunge", "Glute Bridge"]),
-  ]
+  var routines: [Workout]
+
+  init() {
+    routines = [
+      Workout.routine(
+        "Full Body",
+        ["Squat", "Bench Press", "Dumbbell Row", "Shoulder Press", "Romanian Deadlift"]),
+      Workout.routine(
+        "Upper Body",
+        [
+          "Bench Press", "Lat Pulldown", "Shoulder Press", "Dumbbell Row", "Biceps Curl",
+          "Triceps Pushdown",
+        ]),
+      Workout.routine(
+        "Lower Body", ["Squat", "Leg Press", "Romanian Deadlift", "Reverse Lunge", "Glute Bridge"]),
+      Workout.routine("Bodyweight", ["Push-Up", "Squat", "Reverse Lunge", "Glute Bridge"]),
+    ]
+  }
+
   var active: Workout?
   var healthQueue: [UUID]?
   var goal = 3
@@ -106,7 +120,9 @@ struct Journal: Codable {
   var scale: Double { pounds ? 2.20462262185 : 1 }
 
   mutating func finish(at date: Date = .now) -> Workout? {
-    guard var workout = active, !workout.completed.isEmpty else { return nil }
+    guard var workout = active,
+      workout.exercises.contains(where: { $0.sets.contains(where: \.done) })
+    else { return nil }
     workout.ended = date
     for i in workout.exercises.indices {
       workout.exercises[i].sets.removeAll { !$0.done }
@@ -118,10 +134,65 @@ struct Journal: Codable {
   }
 }
 
+private final class JournalQueue {
+  private let queue = DispatchQueue(label: "Move.journal", qos: .userInitiated)
+  private final class Batch {
+    let value = Mutex<Journal?>(nil)
+  }
+  private var batch: Batch?
+
+  func submit(_ journal: Journal, to database: Database, failed: @escaping (String) -> Void) {
+    if let batch,
+      batch.value.withLock({ value in
+        guard value != nil else { return false }
+        value = journal
+        return true
+      })
+    {
+      return
+    }
+    let next = Batch()
+    next.value.withLock { $0 = journal }
+    batch = next
+    queue.async {
+      let snapshot = next.value.withLock { value in
+        defer { value = nil }
+        return value
+      }
+      guard let snapshot else { return }
+      do { try database.save(snapshot) } catch {
+        let message = error.localizedDescription
+        DispatchQueue.main.async { failed(message) }
+      }
+    }
+  }
+
+  @MainActor func perform<T>(_ operation: @escaping () throws -> T) async throws -> T {
+    batch = nil
+    return try await withCheckedThrowingContinuation { continuation in
+      queue.async { continuation.resume(with: Result(catching: operation)) }
+    }
+  }
+}
+
 @Observable final class Store {
-  var journal: Journal { didSet { save() } }
+  @ObservationIgnored private var state: Journal
+  var journal: Journal {
+    get {
+      access(keyPath: \.journal)
+      return state
+    }
+    set {
+      withMutation(keyPath: \.journal) { state = newValue }
+      save()
+    }
+  }
   var error: String?
-  var presenting = false
+  var presenting = false {
+    didSet {
+      if oldValue && !presenting { withMutation(keyPath: \.journal) {} }
+    }
+  }
   var pendingStart: Workout?
 
   func presentPendingWorkout() {
@@ -134,16 +205,17 @@ struct Journal: Codable {
   private(set) var totals = [String: Int]()
   private(set) var revision = 0
   private(set) var finishes = 0
-  private var saving = false
+  @ObservationIgnored private let writer = JournalQueue()
+  private(set) var committing = false
+  @ObservationIgnored private var changedDuringCommit = false
 
   init(url: URL = URL.applicationSupportDirectory.appending(path: "journal.json")) {
-    journal = Journal()
     do {
       try FileManager.default.createDirectory(
         at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
       let db = try Database(url.appendingPathExtension("sqlite"))
       if let existing = try db.load() {
-        journal = existing
+        state = existing
       } else if FileManager.default.fileExists(atPath: url.path) {
         struct Legacy: Decodable { var history: [Workout] }
         let data = try Data(contentsOf: url)
@@ -153,60 +225,103 @@ struct Journal: Codable {
           for workout in legacy.history { try db.insert(workout) }
           try db.save(state)
         }
-        journal = state
+        self.state = state
+      } else {
+        state = Journal()
       }
       database = db
-      refresh()
+      do {
+        latest = try db.latest()
+        totals = try db.totals()
+      } catch { self.error = error.localizedDescription }
     } catch {
+      state = Journal()
       self.error =
         "Couldn’t open the journal. Changes won’t be saved. " + error.localizedDescription
     }
   }
 
-  func refresh() {
+  @MainActor func perform<T>(_ operation: @escaping (Database) throws -> T) async throws -> T {
+    guard let database else { throw DatabaseError(errorDescription: "Journal unavailable.") }
+    return try await writer.perform { try operation(database) }
+  }
+
+  @MainActor func refresh() async {
     do {
-      latest = try database?.page().first
-      totals = try database?.totals() ?? [:]
+      let result = try await perform { (try $0.latest(), try $0.totals()) }
+      latest = result.0
+      totals = result.1
       revision += 1
     } catch { self.error = error.localizedDescription }
   }
 
+  func updateActive(_ workout: Workout) {
+    guard state.active?.id == workout.id else { return }
+    state.active = workout
+    save()
+  }
+
+  @MainActor func flushActive() async { _ = try? await writer.perform {} }
+
   private func save() {
-    guard !saving else { return }
-    do { try database?.save(journal) } catch { self.error = error.localizedDescription }
+    if committing {
+      changedDuringCommit = true
+      return
+    }
+    guard let database else { return }
+    writer.submit(state, to: database) { [weak self] message in self?.error = message }
   }
 
-  func addRoutine(_ routine: Workout) throws {
-    guard let database else { throw DatabaseError(errorDescription: "Journal unavailable") }
-    var state = journal
-    state.routines.append(routine)
-    try database.save(state)
-    saving = true
-    journal = state
-    saving = false
-  }
-
-  func finish(at date: Date = .now) {
-    var state = journal
-    guard let database, let workout = state.finish(at: date) else { return }
-    do {
-      try database.transaction {
-        try database.insert(workout)
-        try database.save(state)
+  @MainActor private func commit(_ snapshot: Journal, workout: Workout? = nil) async throws {
+    guard !committing else { throw DatabaseError(errorDescription: "Journal busy. Try again.") }
+    committing = true
+    defer {
+      committing = false
+      if changedDuringCommit {
+        changedDuringCommit = false
+        save()
       }
-      saving = true
-      journal = state
-      saving = false
-      refresh()
+    }
+    try await perform { database in
+      try database.transaction {
+        if let workout { try database.insert(workout) }
+        try database.save(snapshot)
+      }
+    }
+    withMutation(keyPath: \.journal) {
+      if !changedDuringCommit {
+        state = snapshot
+      } else if let workout {
+        if state.active?.id == workout.id { state.active = nil }
+        if let end = workout.ended, end > workout.started { state.healthQueue?.append(workout.id) }
+      } else if let routine = snapshot.routines.last {
+        state.routines.append(routine)
+      }
+    }
+  }
+
+  @MainActor func addRoutine(_ routine: Workout) async throws {
+    var snapshot = state
+    snapshot.routines.append(routine)
+    try await commit(snapshot)
+  }
+
+  @MainActor func finish(at date: Date = .now) async {
+    var snapshot = state
+    guard let workout = snapshot.finish(at: date) else { return }
+    do {
+      try await commit(snapshot, workout: workout)
+      await refresh()
       finishes += 1
     } catch { self.error = error.localizedDescription }
   }
 
-  func delete(_ ids: [String]) {
-    guard let database else { return }
+  @MainActor func delete(_ ids: [String]) async {
     do {
-      try database.transaction { for id in ids { try database.delete(id) } }
-      refresh()
+      try await perform { database in
+        try database.transaction { for id in ids { try database.delete(id) } }
+      }
+      await refresh()
     } catch { self.error = error.localizedDescription }
   }
 

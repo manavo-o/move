@@ -2,8 +2,8 @@ import HealthKit
 import SwiftUI
 
 @MainActor @Observable final class HealthExport {
-  private let health = HKHealthStore()
-  private let type = HKObjectType.workoutType()
+  @ObservationIgnored private lazy var health = HKHealthStore()
+  @ObservationIgnored private lazy var type = HKObjectType.workoutType()
   private(set) var busy = false
   private(set) var issue: String?
 
@@ -41,11 +41,8 @@ import SwiftUI
   }
 
   static func drain(_ store: Store, write: (UUID, Date, Date) async throws -> Void) async throws {
-    guard let database = store.database else {
-      throw DatabaseError(errorDescription: "Journal unavailable.")
-    }
     while let id = store.journal.healthQueue?.first {
-      if let workout = try database.workout(id: id.uuidString), let end = workout.ended {
+      if let workout = try await store.perform({ try $0.workout(id: id.uuidString) }), let end = workout.ended {
         try await write(id, workout.started, end)
       }
       store.journal.healthQueue?.removeAll { $0 == id }

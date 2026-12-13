@@ -32,14 +32,14 @@ enum CompanionAPI {
       && name.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
   }
 
-  static func reply(to data: Data, store: Store, writable: Bool) -> Data {
+  @MainActor static func reply(to data: Data, store: Store, writable: Bool) async -> Data {
     let encoder = JSONEncoder()
     encoder.dateEncodingStrategy = .iso8601
     func failure(_ message: String) -> Data {
       (try? encoder.encode(["error": message])) ?? Data()
     }
     guard let request = try? JSONDecoder().decode(Request.self, from: data),
-      let db = store.database
+      store.database != nil
     else { return failure("Invalid request or unavailable journal") }
     do {
       switch request.method {
@@ -52,7 +52,9 @@ enum CompanionAPI {
         let offset = request.offset ?? 0
         guard offset >= 0 else { return failure("Invalid offset") }
         return try encoder.encode([
-          "exercises": db.summary(matching: request.query ?? "", offset: offset)
+          "exercises": await store.perform {
+            try $0.summary(matching: request.query ?? "", offset: offset)
+          }
         ])
       case "training_totals":
         let totals = store.totals
@@ -67,18 +69,24 @@ enum CompanionAPI {
       case "list_workouts":
         var cursor: SessionRow?
         if let after = request.after?.uuidString {
-          guard let workout = try db.workout(id: after), let end = workout.ended else {
+          guard let workout = try await store.perform({ try $0.workout(id: after) }),
+            let end = workout.ended
+          else {
             return failure("Invalid cursor")
           }
           cursor = SessionRow(id: after, name: workout.name, end: end, exercises: 0, sets: 0)
         }
         return try encoder.encode([
-          "workouts": db.page(after: cursor, matching: request.query ?? "")
+          "workouts": await store.perform {
+            try $0.page(after: cursor, matching: request.query ?? "")
+          }
         ])
       case "get_workout":
-        guard let id = request.id,
-          let workout = try store.journal.routines.first(where: { $0.id == id })
-            ?? db.workout(id: id.uuidString)
+        guard let id = request.id else { return failure("Workout not found") }
+        if let routine = store.journal.routines.first(where: { $0.id == id }) {
+          return try encoder.encode(routine)
+        }
+        guard let workout = try await store.perform({ try $0.workout(id: id.uuidString) })
         else { return failure("Workout not found") }
         return try encoder.encode(workout)
       case "create_routine":
@@ -104,7 +112,7 @@ enum CompanionAPI {
                 Entry(weight: lift.kg, reps: lift.reps, target: lift.goal.isRange ? lift.goal : nil)
               })
           })
-        try store.addRoutine(routine)
+        try await store.addRoutine(routine)
         return try encoder.encode(RoutineRow(id: routine.id, name: name, exercises: lifts.count))
       default: return failure("Unknown method")
       }

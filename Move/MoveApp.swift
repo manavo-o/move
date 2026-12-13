@@ -10,10 +10,11 @@ extension Color {
 }
 
 @main struct MoveApp: App {
-  @Environment(\.scenePhase) private var scenePhase
   @State private var health = HealthExport()
-  @State private var store = MoveApp.makeStore()
-  private static func makeStore() -> Store {
+  @State private var store: Store?
+  private let opening = Task.detached(priority: .userInitiated) { MoveApp.makeStore() }
+
+  nonisolated private static func makeStore() -> Store {
     #if DEBUG
       if let key = UserDefaults.standard.string(forKey: "testJournal"),
         let id = UUID(uuidString: key)
@@ -25,47 +26,71 @@ extension Color {
   }
   var body: some Scene {
     WindowGroup {
-      @Bindable var model = store
-      TabView {
-        Tab("Today", systemImage: "figure.strengthtraining.traditional") { Today() }
-        Tab("History", systemImage: "calendar") { History() }
-        Tab("Progress", systemImage: "chart.xyaxis.line") { Progress() }
-      }
-      .tabViewBottomAccessory(isEnabled: store.journal.active != nil) {
-        if let workout = store.journal.active {
-          Button {
-            store.presenting = true
-          } label: {
-            HStack {
-              Image(systemName: "figure.strengthtraining.traditional").foregroundStyle(Color.ember)
-              Text(workout.name).font(.headline).lineLimit(1)
-              Spacer()
-              Text(workout.started, style: .timer).monospacedDigit().fixedSize()
-              Image(systemName: "chevron.up").font(.caption.bold())
-            }.padding(.horizontal).frame(minHeight: 44).contentShape(Rectangle())
-          }.buttonStyle(.plain).accessibilityLabel("Open active workout")
+      if let store {
+        JournalView(store: store, health: health)
+      } else {
+        ProgressView().task {
+          store = await opening.value
         }
       }
-      .sheet(isPresented: $model.presenting) {
-        if let session = store.journal.active {
-          ActiveEditor(session: session)
-        }
-      }
-      .alert(
-        "Journal Error",
-        isPresented: Binding(get: { store.error != nil }, set: { _ in store.error = nil })
-      ) {
-        Button("OK") {}
-      } message: {
-        Text(store.error ?? "")
-      }
-      .modifier(WorkoutFeedback(finishedCount: store.finishes))
-      .environment(store).environment(health).tint(.ember)
-      .onChange(of: scenePhase, initial: true) {
-        if scenePhase == .active { health.flush(store) }
-      }
-      .onChange(of: store.finishes) { health.flush(store) }
     }
+  }
+}
+
+private struct JournalView: View {
+  @Environment(\.scenePhase) private var scenePhase
+  let store: Store
+  let health: HealthExport
+
+  var body: some View {
+    @Bindable var model = store
+    TabView {
+      Tab("Today", systemImage: "figure.strengthtraining.traditional") { Today() }
+      Tab("History", systemImage: "calendar") { History() }
+      Tab("Progress", systemImage: "chart.xyaxis.line") { Progress() }
+    }
+    .tabViewBottomAccessory(isEnabled: store.journal.active != nil) {
+      if let workout = store.journal.active {
+        Button {
+          store.presenting = true
+        } label: {
+          HStack {
+            Image(systemName: "figure.strengthtraining.traditional").foregroundStyle(Color.ember)
+            Text(workout.name).font(.headline).lineLimit(1)
+            Spacer()
+            Text(workout.started, style: .timer).monospacedDigit().fixedSize()
+            Image(systemName: "chevron.up").font(.caption.bold())
+          }.padding(.horizontal).frame(minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel("Open active workout")
+      }
+    }
+    .sheet(isPresented: $model.presenting) {
+      if let session = store.journal.active {
+        ActiveEditor(session: session)
+      }
+    }
+    .alert(
+      "Journal Error",
+      isPresented: Binding(get: { store.error != nil }, set: { _ in store.error = nil })
+    ) {
+      Button("OK") {}
+    } message: {
+      Text(store.error ?? "")
+    }
+    .modifier(WorkoutFeedback(finishedCount: store.finishes))
+    .environment(store).environment(health).tint(.ember)
+    .onChange(of: scenePhase, initial: true) {
+      if scenePhase == .active {
+        health.flush(store)
+      } else {
+        let token = UIApplication.shared.beginBackgroundTask()
+        Task {
+          await store.flushActive()
+          UIApplication.shared.endBackgroundTask(token)
+        }
+      }
+    }
+    .onChange(of: store.finishes) { health.flush(store) }
   }
 }
 
@@ -115,7 +140,8 @@ struct Today: View {
           }
           Button("New Routine", systemImage: "plus") { draft = .routine("", []) }
         } header: {
-          let header = typeSize.isAccessibilitySize
+          let header =
+            typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
             : AnyLayout(HStackLayout())
           header {
@@ -258,7 +284,8 @@ struct Week: View {
     }.padding(.top, 10).padding(.bottom, 5).padding(.horizontal, 6)
       .task(id: "\(store.revision)-\(start)") {
         if let week = calendar.dateInterval(of: .weekOfYear, for: date) {
-          workouts = (try? store.database?.dates(in: week)) ?? []
+          let dates = try? await store.perform { try $0.dates(in: week) }
+          if !Task.isCancelled { workouts = dates ?? [] }
         }
       }
   }

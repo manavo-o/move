@@ -124,6 +124,10 @@ final class Database {
     String(cString: sqlite3_column_text(row, column))
   }
 
+  private func payload(_ row: OpaquePointer, _ column: Int32 = 0) -> Data {
+    Data(bytes: sqlite3_column_blob(row, column), count: Int(sqlite3_column_bytes(row, column)))
+  }
+
   private func json<T: Encodable>(_ value: T) throws -> String {
     String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
   }
@@ -135,7 +139,7 @@ final class Database {
   func load() throws -> Journal? {
     var journal: Journal?
     try query("SELECT payload FROM state WHERE id=1") {
-      journal = try JSONDecoder().decode(Journal.self, from: Data(text($0).utf8))
+      journal = try JSONDecoder().decode(Journal.self, from: payload($0))
     }
     return journal
   }
@@ -147,21 +151,23 @@ final class Database {
       "INSERT INTO session VALUES(?,?,?,?,?,?)",
       [
         id, workout.name, time,
-        String(workout.exercises.count), String(workout.completed.count), try json(workout),
+        String(workout.exercises.count), String(workout.completedCount), try json(workout),
       ])
     for lift in workout.exercises where lift.historyName != nil {
       try query("INSERT OR IGNORE INTO liftAlias VALUES(?,?)", [id, lift.name])
     }
-    for (name, exercises) in Dictionary(grouping: workout.exercises, by: \.historyKey) {
-      let sets = exercises.flatMap(\.completed)
-      guard !sets.isEmpty else { continue }
+    var lifts = [String: (weight: Double, reps: Int, count: Int)]()
+    for exercise in workout.exercises {
+      var best = lifts[exercise.historyKey] ?? (0, 0, 0)
+      for entry in exercise.sets where entry.done {
+        best = (max(best.0, entry.weight), max(best.1, entry.reps), best.2 + 1)
+      }
+      if best.2 > 0 { lifts[exercise.historyKey] = best }
+    }
+    for (name, best) in lifts {
       try query(
         "INSERT INTO lift VALUES(?,?,?,?,?,?)",
-        [
-          id, name, time,
-          String(sets.map(\.weight).max() ?? 0), String(sets.map(\.reps).max() ?? 0),
-          String(sets.count),
-        ])
+        [id, name, time, String(best.weight), String(best.reps), String(best.count)])
     }
   }
 
@@ -169,7 +175,7 @@ final class Database {
     let decoder = JSONDecoder()
     try query("SELECT payload FROM session ORDER BY ended, id") { row in
       try Task.checkCancellation()
-      try visit(decoder.decode(Workout.self, from: Data(text(row).utf8)))
+      try visit(decoder.decode(Workout.self, from: payload(row)))
     }
   }
 
@@ -189,8 +195,8 @@ final class Database {
           """
         ) { row in
           try Task.checkCancellation()
-          let saved = try decoder.decode(Workout.self, from: Data(text(row).utf8))
-          let incoming = try decoder.decode(Workout.self, from: Data(text(row, 1).utf8))
+          let saved = try decoder.decode(Workout.self, from: payload(row))
+          let incoming = try decoder.decode(Workout.self, from: payload(row, 1))
           guard try matches(saved, incoming) else {
             throw DatabaseError(errorDescription: "A different workout already uses this ID.")
           }
@@ -217,8 +223,11 @@ final class Database {
     try query("DELETE FROM session WHERE id=?", [id])
   }
 
+  func latest() throws -> SessionRow? {
+    try sessionRows("ORDER BY ended DESC,id DESC LIMIT 1", []).first
+  }
+
   func page(after cursor: SessionRow? = nil, matching search: String = "") throws -> [SessionRow] {
-    var rows = [SessionRow]()
     var conditions = [String]()
     var args = [String]()
     if let cursor {
@@ -238,10 +247,16 @@ final class Database {
       args += [term, term, term]
     }
     let filter = conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
-    try query(
-      "SELECT id,name,ended,exercises,sets FROM session \(filter) ORDER BY ended DESC,id DESC LIMIT 40",
-      args
-    ) { r in
+    if !term.isEmpty {
+      sqlite3_progress_handler(connection, 4000, { _ in Task.isCancelled ? 1 : 0 }, nil)
+    }
+    defer { if !term.isEmpty { sqlite3_progress_handler(connection, 0, nil, nil) } }
+    return try sessionRows("\(filter) ORDER BY ended DESC,id DESC LIMIT 40", args)
+  }
+
+  private func sessionRows(_ clause: String, _ args: [String]) throws -> [SessionRow] {
+    var rows = [SessionRow]()
+    try query("SELECT id,name,ended,exercises,sets FROM session \(clause)", args) { r in
       rows.append(
         SessionRow(
           id: text(r), name: text(r, 1),
@@ -280,9 +295,29 @@ final class Database {
     }
     var result: Workout?
     try query(sql, [argument]) {
-      result = try JSONDecoder().decode(Workout.self, from: Data(text($0).utf8))
+      result = try JSONDecoder().decode(Workout.self, from: payload($0))
     }
     return result
+  }
+
+  func previous(routine: String, lifts: Set<String>) throws -> (Workout?, [String: PreviousSets]) {
+    try execute("BEGIN")
+    defer { try? execute("ROLLBACK") }
+    let last = try workout(routine: routine)
+    var grouped = [String: [String]]()
+    for lift in lifts {
+      try Task.checkCancellation()
+      try query("SELECT sessionID FROM lift WHERE name=? ORDER BY ended DESC LIMIT 1", [lift]) {
+        grouped[text($0), default: []].append(lift)
+      }
+    }
+    var results = [String: PreviousSets]()
+    for (id, keys) in grouped {
+      try Task.checkCancellation()
+      guard let session = try (id == last?.id.uuidString ? last : workout(id: id)) else { continue }
+      for key in keys { results[key] = PreviousSets(session: session, key: key) }
+    }
+    return (last, results)
   }
 
   func totals() throws -> [String: Int] {

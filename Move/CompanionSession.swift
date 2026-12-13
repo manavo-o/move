@@ -90,20 +90,33 @@ import Observation
           let request = try AES.GCM.open(
             box, using: key, authenticating: Data("Move1 request".utf8) + challenge)
           self.requests += 1
-          var response = CompanionAPI.reply(to: request, store: store, writable: writable)
-          if response.count > 2_000_000 { response = Data(#"{"error":"Result too large"}"#.utf8) }
-          let aad = Data("Move1 response".utf8) + challenge + box.tag
-          let sealed = try AES.GCM.seal(response, using: key, authenticating: aad)
-          guard let body = sealed.combined else {
-            self.close(peer)
-            return
+          Task { @MainActor in
+            guard self.peers.contains(where: { $0 === peer }) else { return }
+            do {
+              let response = await CompanionAPI.reply(to: request, store: store, writable: writable)
+              guard self.peers.contains(where: { $0 === peer }) else { return }
+              try self.send(response, to: peer, key: key, challenge: challenge, tag: box.tag)
+            } catch { self.close(peer) }
           }
-          let prefix = withUnsafeBytes(of: UInt32(body.count).bigEndian) { Data($0) }
-          peer.send(
-            content: prefix + body,
-            completion: .contentProcessed { [weak self] _ in self?.close(peer) })
         } catch { self.close(peer) }
       }
     }
+  }
+
+  private func send(
+    _ result: Data, to peer: NWConnection, key: SymmetricKey, challenge: Data, tag: Data
+  ) throws {
+    var response = result
+    if response.count > 2_000_000 { response = Data(#"{"error":"Result too large"}"#.utf8) }
+    let aad = Data("Move1 response".utf8) + challenge + tag
+    let sealed = try AES.GCM.seal(response, using: key, authenticating: aad)
+    guard let body = sealed.combined else {
+      self.close(peer)
+      return
+    }
+    let prefix = withUnsafeBytes(of: UInt32(body.count).bigEndian) { Data($0) }
+    peer.send(
+      content: prefix + body,
+      completion: .contentProcessed { [weak self] _ in self?.close(peer) })
   }
 }

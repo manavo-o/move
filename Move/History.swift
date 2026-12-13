@@ -46,13 +46,13 @@ struct History: View {
           isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
           presenting: deleting
         ) { row in
-          Button("Delete", role: .destructive) { store.delete([row.id]) }
+          Button("Delete", role: .destructive) { Task { await store.delete([row.id]) } }
           Button("Cancel", role: .cancel) {}
         } message: { row in
           Text("\(row.name) on \(row.end.formatted()) will be removed from History and Progress.")
         }
         .navigationDestination(item: $selectedWorkout) { id in
-          if let workout = try? store.database?.workout(id: id) { WorkoutDetail(workout: workout) }
+          SessionDestination(id: id)
         }
         .task(id: "\(store.revision)-\(search)") {
           openWorkout = nil
@@ -78,9 +78,14 @@ struct History: View {
     guard let url = store.database?.url else { return }
     let term = search
     do {
-      let page = try await Task.detached(priority: .userInitiated) {
+      let task = Task.detached(priority: .userInitiated) {
         try Database(url, reader: true).page(after: cursor, matching: term)
-      }.value
+      }
+      let page = try await withTaskCancellationHandler {
+        try await task.value
+      } onCancel: {
+        task.cancel()
+      }
       guard !Task.isCancelled, term == search, cursor?.id == rows.last?.id else { return }
       rows.append(contentsOf: page)
       more = page.count == 40
@@ -90,6 +95,26 @@ struct History: View {
       more = false
       loading = false
       store.error = error.localizedDescription
+    }
+  }
+}
+
+private struct SessionDestination: View {
+  @Environment(Store.self) private var store
+  let id: String
+  @State private var session: Workout?
+  @State private var unavailable = false
+
+  var body: some View {
+    Group {
+      if let session { WorkoutDetail(workout: session) }
+      else if unavailable { ContentUnavailableView("Workout unavailable", systemImage: "calendar") }
+      else { ProgressView() }
+    }.task(id: id) {
+      let result = try? await store.perform { try $0.workout(id: id) }
+      guard !Task.isCancelled else { return }
+      session = result
+      unavailable = result == nil
     }
   }
 }

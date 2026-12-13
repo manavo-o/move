@@ -7,8 +7,10 @@ struct ExercisePicker: View {
   let select: (String) -> Void
   var known: [String: Int] {
     var names = store.totals
-    for exercise in store.journal.routines.flatMap(\.exercises) where names[exercise.name] == nil {
-      names[exercise.name] = 0
+    for routine in store.journal.routines {
+      for exercise in routine.exercises where names[exercise.name] == nil {
+        names[exercise.name] = 0
+      }
     }
     return names
   }
@@ -25,14 +27,15 @@ struct ExercisePicker: View {
     NavigationStack {
       List {
         if text.isEmpty {
-          let frequent = Array(suggestions.filter { names[$0, default: 0] > 0 }.prefix(5))
+          let groups = Dictionary(grouping: suggestions) { Catalog.exercises[$0] ?? "Custom" }
+          let frequent = Array(suggestions.lazy.filter { names[$0, default: 0] > 0 }.prefix(5))
           if !frequent.isEmpty {
             Section("Frequently Used") {
               ForEach(frequent, id: \.self) { name in Button(name) { choose(name) } }
             }
           }
           ForEach(Catalog.groups + ["Custom"], id: \.self) { group in
-            let items = suggestions.filter { (Catalog.exercises[$0] ?? "Custom") == group }.sorted()
+            let items = groups[group, default: []].sorted()
             if !items.isEmpty {
               Section(group) {
                 ForEach(items, id: \.self) { name in
@@ -49,10 +52,11 @@ struct ExercisePicker: View {
               LabeledContent(name, value: Catalog.exercises[name] ?? "Custom")
             }.foregroundStyle(.primary)
           }
-          if !suggestions.contains(where: {
-            ExerciseSearch.normalize($0) == ExerciseSearch.normalize(text)
-          }),
-            ExerciseSearch.canonical(text) == nil
+          let key = ExerciseSearch.normalize(text)
+          if ExerciseSearch.canonical(text) == nil,
+            !suggestions.contains(where: {
+              Catalog.exercises[$0] == nil && ExerciseSearch.normalize($0) == key
+            })
           {
             Button("Create “\(text)”", systemImage: "plus") { choose(text) }
           }
@@ -86,7 +90,7 @@ struct PreviousWorkout: View {
             let duration = Duration.seconds(previous.duration).formatted(
               .time(pattern: previous.duration >= 3600 ? .hourMinuteSecond : .minuteSecond))
             Text(
-              "\(previous.completed.count) \(previous.completed.count == 1 ? "set" : "sets") · \(duration) · \(volume) \(store.journal.unit)"
+              "\(previous.completedCount) \(previous.completedCount == 1 ? "set" : "sets") · \(duration) · \(volume) \(store.journal.unit)"
             )
             .font(.subheadline).foregroundStyle(.secondary)
           }

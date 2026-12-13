@@ -1,24 +1,25 @@
 import SwiftUI
 
 extension Store {
-  func replaceSession(_ workout: Workout) throws {
-    let record = try HistoryRecord.from(workout)
-    try record.validate()
-    let encoder = JSONEncoder()
-    encoder.dateEncodingStrategy = .iso8601
-    guard try encoder.encode(record).count <= HistoryRecord.byteLimit,
-      workout.exercises.allSatisfy({ $0.sets.allSatisfy(\.done) })
-    else { throw DatabaseError(errorDescription: "Check the completed sets and workout size.") }
-    guard let database else { throw DatabaseError(errorDescription: "Journal unavailable.") }
-    let id = workout.id.uuidString
-    try database.transaction {
-      guard let saved = try database.workout(id: id), saved.started == workout.started,
-        saved.ended == workout.ended
-      else { throw DatabaseError(errorDescription: "The original session is unavailable.") }
-      try database.delete(id)
-      try database.insert(workout)
+  @MainActor func replaceSession(_ workout: Workout) async throws {
+    try await perform { database in
+      let record = try HistoryRecord.from(workout)
+      try record.validate()
+      let encoder = JSONEncoder()
+      encoder.dateEncodingStrategy = .iso8601
+      guard try encoder.encode(record).count <= HistoryRecord.byteLimit,
+        workout.exercises.allSatisfy({ $0.sets.allSatisfy(\.done) })
+      else { throw DatabaseError(errorDescription: "Check the completed sets and workout size.") }
+      let id = workout.id.uuidString
+      try database.transaction {
+        guard let saved = try database.workout(id: id), saved.started == workout.started,
+          saved.ended == workout.ended
+        else { throw DatabaseError(errorDescription: "The original session is unavailable.") }
+        try database.delete(id)
+        try database.insert(workout)
+      }
     }
-    refresh()
+    await refresh()
   }
 }
 
@@ -27,6 +28,7 @@ struct HistoryEditor: View {
   @Environment(\.dismiss) private var dismiss
   @State var draft: Workout
   @State private var error: String?
+  @State private var saving = false
   @State private var adding = false
   let saved: (Workout) -> Void
 
@@ -47,6 +49,7 @@ struct HistoryEditor: View {
               next.id = UUID()
               lift.sets.append(next)
             }.disabled(lift.sets.count >= 50)
+              .listRowSeparator(.hidden, edges: .bottom)
           } header: {
             HStack {
               Text(lift.name)
@@ -55,7 +58,7 @@ struct HistoryEditor: View {
                 draft.exercises.removeAll { $0.id == lift.id }
               }.labelStyle(.iconOnly).frame(minHeight: 44)
             }
-          }
+          }.listSectionSeparator(.hidden, edges: .bottom)
         }
         Button("Add Exercise", systemImage: "plus") { adding = true }
           .disabled(draft.exercises.count >= 80)
@@ -66,14 +69,19 @@ struct HistoryEditor: View {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
         ToolbarItem(placement: .confirmationAction) {
           Button("Save") {
-            do {
-              try store.replaceSession(draft)
-              saved(draft)
-              dismiss()
-            } catch { self.error = error.localizedDescription }
+            saving = true
+            Task {
+              defer { saving = false }
+              do {
+                try await store.replaceSession(draft)
+                saved(draft)
+                dismiss()
+              } catch { self.error = error.localizedDescription }
+            }
           }.disabled(draft.exercises.isEmpty || draft.exercises.contains { $0.sets.isEmpty })
         }
       }
+      .disabled(saving).interactiveDismissDisabled(saving)
       .sheet(isPresented: $adding) {
         ExercisePicker { name in
           draft.exercises.append(Exercise(name: name, sets: [Entry(reps: 0, done: true)]))

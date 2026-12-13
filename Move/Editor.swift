@@ -24,12 +24,13 @@ struct WorkoutEditor: View {
   var valid: Bool {
     !workout.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       && !workout.exercises.isEmpty
-      && workout.exercises.flatMap(\.sets).allSatisfy {
-        (live && !$0.done) || $0.isValid
+      && workout.exercises.allSatisfy { exercise in
+        exercise.sets.allSatisfy { (live && !$0.done) || $0.isValid }
       }
   }
 
   var body: some View {
+    let completedCount = live ? workout.completedCount : 0
     NavigationStack {
       List {
         Section {
@@ -41,7 +42,7 @@ struct WorkoutEditor: View {
               Text(workout.started, style: .timer).monospacedDigit()
               Spacer()
               Text(
-                workout.completed.count == 1 ? "1 set done" : "\(workout.completed.count) sets done"
+                completedCount == 1 ? "1 set done" : "\(completedCount) sets done"
               ).foregroundStyle(.secondary)
             }
           } else if store.journal.active == nil {
@@ -53,9 +54,9 @@ struct WorkoutEditor: View {
           }
           if let lastWorkout { PreviousWorkout(previous: lastWorkout) }
         }
-        ForEach($workout.exercises) { $exercise in
+        ForEach(workout.exercises.enumerated(), id: \.element.id) { index, exercise in
           ExerciseSection(
-            exercise: $exercise, live: live, editing: $editing,
+            snapshot: exercise, index: index, exercise: $workout.exercises[index], live: live, editing: $editing,
             previous: priorSets[exercise.historyKey]?.entries(for: exercise) ?? [],
             editingTarget: $editingTarget,
             editName: {
@@ -77,15 +78,7 @@ struct WorkoutEditor: View {
         let names = Set(workout.exercises.map(\.historyKey))
         let task = Task.detached(priority: .userInitiated) {
           let reader = try Database(url, reader: true)
-          let last = try reader.workout(routine: name)
-          var results = [String: PreviousSets]()
-          for lift in names {
-            try Task.checkCancellation()
-            if let session = try reader.workout(lift: lift) {
-              results[lift] = PreviousSets(session: session, key: lift)
-            }
-          }
-          return (last, results)
+          return try reader.previous(routine: name, lifts: names)
         }
         let result = await withTaskCancellationHandler {
           try? await task.value
@@ -157,7 +150,7 @@ struct WorkoutEditor: View {
                 save()
                 dismiss()
               }
-            }.disabled(!valid || (live && workout.completed.isEmpty))
+            }.disabled(!valid || (live && completedCount == 0))
           }
         }
       }
@@ -177,7 +170,7 @@ struct WorkoutEditor: View {
         Button("Discard", role: .destructive) { close(save: false) }
       }
       .confirmationDialog(
-        "Save \(workout.completed.count) completed sets?", isPresented: $finish,
+        "Save \(completedCount) completed sets?", isPresented: $finish,
         titleVisibility: .visible
       ) {
         Button("Finish Workout") { close(save: true) }
@@ -188,9 +181,12 @@ struct WorkoutEditor: View {
   }
 
   func close(save: Bool) {
-    dismiss()
-    if save { store.finish() } else { store.journal.active = nil }
-    Task { await TimerControl.stop() }
+    Task {
+      if save { await store.finish() } else { store.journal.active = nil }
+      guard store.journal.active == nil else { return }
+      dismiss()
+      await TimerControl.stop()
+    }
   }
 
   func save() {
@@ -202,7 +198,15 @@ struct WorkoutEditor: View {
   }
 }
 
-struct ExerciseSection: View {
+struct ExerciseSection: View, Equatable {
+  let snapshot: Exercise
+  let index: Int
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.index == rhs.index && lhs.live == rhs.live && lhs.snapshot == rhs.snapshot
+      && lhs.previous == rhs.previous
+  }
+
   @Environment(Store.self) private var store
   @Environment(\.dynamicTypeSize) private var typeSize
   @Binding var exercise: Exercise
@@ -213,10 +217,10 @@ struct ExerciseSection: View {
   let editName: () -> Void
   let remove: () -> Void
   @AppStorage("haptics") private var haptics = true
-  private var timed: Bool { exercise.timed }
+  private var timed: Bool { snapshot.timed }
   private var large: Bool { typeSize >= .xxLarge }
   private var sharedGoal: RepTarget? {
-    guard let first = exercise.sets.first?.goal, exercise.sets.allSatisfy({ $0.goal == first })
+    guard let first = snapshot.sets.first?.goal, snapshot.sets.allSatisfy({ $0.goal == first })
     else { return nil }
     return first
   }
@@ -247,9 +251,8 @@ struct ExerciseSection: View {
         }.font(.subheadline.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
           .minimumScaleFactor(0.75)
       }
-      ForEach($exercise.sets) { entry in
-        let item = entry.wrappedValue
-        let offset = exercise.sets.firstIndex(where: { $0.id == item.id }) ?? 0
+      ForEach(snapshot.sets.enumerated(), id: \.element.id) { offset, item in
+        let entry = $exercise.sets[offset]
         let index = offset + 1
         let prior = previous.indices.contains(offset) ? previousResult(previous[offset]) : nil
         let layout =
@@ -317,7 +320,7 @@ struct ExerciseSection: View {
               editing.wrappedValue = false
               entry.wrappedValue.toggleCompletion()
               if entry.wrappedValue.done {
-                let name = exercise.name
+                let name = snapshot.name
                 Task { await TimerControl.start(store.journal.rest, name: name) }
               }
             } label: {
@@ -354,13 +357,13 @@ struct ExerciseSection: View {
         let last = exercise.sets.last ?? Entry()
         exercise.sets.append(
           live ? last.unlogged() : Entry(reps: last.goal.lower, target: last.goal))
-      }
+      }.listRowSeparator(.hidden, edges: .bottom)
     } header: {
       HStack {
         let layout =
           large ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
         layout {
-          Text(exercise.name).font(.headline).foregroundStyle(Color.primary).fixedSize(
+          Text(snapshot.name).font(.headline).foregroundStyle(Color.primary).fixedSize(
             horizontal: false, vertical: true)
           if live, let common {
             Text(common.label + (timed ? " sec" : " reps")).font(.subheadline.weight(.medium))
@@ -371,20 +374,20 @@ struct ExerciseSection: View {
         Menu {
           if live {
             Button("Swap Exercise", systemImage: "arrow.triangle.2.circlepath", action: editName)
-              .disabled(exercise.sets.allSatisfy(\.done))
+              .disabled(snapshot.sets.allSatisfy(\.done))
           } else {
             Button("Edit Name", systemImage: "pencil", action: editName)
           }
-          if let first = exercise.sets.first {
+          if let first = snapshot.sets.first {
             Button("Edit Targets", systemImage: "target") { editingTarget = first }
           }
           Button("Remove Exercise", systemImage: "trash", role: .destructive, action: remove)
         } label: {
           Image(systemName: "ellipsis.circle").font(.title3).frame(width: 44, height: 44)
             .contentShape(Rectangle())
-        }.accessibilityLabel("Options for \(exercise.name)")
+        }.accessibilityLabel("Options for \(snapshot.name)")
       }.textCase(nil)
-    }
+    }.listSectionSeparator(.hidden, edges: .bottom)
   }
 }
 
@@ -426,14 +429,29 @@ struct RestBar: View {
 struct ActiveEditor: View {
   @Environment(Store.self) var store
   @State var session: Workout
+  #if DEBUG
+    @State private var probe: WorkoutFrameProbe?
+  #endif
   var body: some View {
     WorkoutEditor(
       workout: Binding(
         get: { session },
         set: { value in
           session = value
-          if store.journal.active?.id == value.id { store.journal.active = value }
+          store.updateActive(value)
         }), live: true)
+      .disabled(store.committing).interactiveDismissDisabled(store.committing)
+      #if DEBUG
+        .onAppear {
+          if ProcessInfo.processInfo.arguments.contains("-measureWorkoutFrames") {
+            probe = WorkoutFrameProbe()
+          }
+        }
+        .onDisappear {
+          probe?.stop()
+          probe = nil
+        }
+      #endif
   }
 }
 
@@ -622,3 +640,35 @@ private struct ExerciseNameEditor: View {
     }
   }
 }
+
+#if DEBUG
+  @MainActor private final class WorkoutFrameProbe {
+    private var link: CADisplayLink?
+    private var previous: CFTimeInterval?
+    private var samples = [Double]()
+
+    init() {
+      samples.reserveCapacity(6000)
+      let link = CADisplayLink(target: self, selector: #selector(record))
+      link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+      link.add(to: .main, forMode: .common)
+      self.link = link
+    }
+
+    @objc private func record(_ link: CADisplayLink) {
+      if let previous, samples.count < 12000 {
+        samples.append((link.timestamp - previous) * 1000)
+      }
+      previous = link.timestamp
+    }
+
+    func stop() {
+      link?.invalidate()
+      let intervals = samples
+      Task.detached {
+        let path = URL.temporaryDirectory.appending(path: "workout-frames.json")
+        try? JSONEncoder().encode(intervals).write(to: path, options: .atomic)
+      }
+    }
+  }
+#endif

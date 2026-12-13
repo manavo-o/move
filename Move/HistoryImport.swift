@@ -366,7 +366,7 @@ struct HistoryImporter: View {
           }
           stage = nil
           keep = false
-          store.refresh()
+          await store.refresh()
           message = "Added \(result.added) workouts. Skipped \(result.skipped) duplicates."
         }
       } catch is CancellationError { message = "Import stopped. No changes saved." } catch {

@@ -499,3 +499,34 @@ extension Flow {
     app.buttons["Cancel"].tap()
   }
 }
+
+final class Performance: XCTestCase {
+  @MainActor func testLaunch() {
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    let options = XCTMeasureOptions()
+    options.iterationCount = 5
+    measure(metrics: [XCTApplicationLaunchMetric(waitUntilResponsive: true)], options: options) {
+      app.launch()
+    }
+  }
+
+  @MainActor func testWorkoutHitches() {
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString, "-measureWorkoutFrames"]
+    app.launch()
+    app.buttons["Start Workout"].tap()
+    XCTAssertTrue(app.buttons["Complete set 1"].firstMatch.waitForExistence(timeout: 5))
+    let options = XCTMeasureOptions()
+    options.iterationCount = 3
+    measure(metrics: [XCTHitchMetric(application: app)], options: options) {
+      app.buttons["Complete set 1"].firstMatch.tap()
+      app.buttons["Skip"].tap()
+      app.buttons["Undo set 1"].firstMatch.tap()
+      app.swipeUp()
+      app.swipeDown()
+    }
+    app.buttons["Minimize"].tap()
+    XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 5))
+  }
+}
