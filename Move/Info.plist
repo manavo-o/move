@@ -17,9 +17,11 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
+	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSHealthUpdateUsageDescription</key>
+	<string>Save the start and end times of strength workouts you finish in Move to Apple Health.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to your desktop companion while you share Move over Wi-Fi.</string>
 	<key>NSSupportsLiveActivities</key>

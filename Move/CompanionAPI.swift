@@ -8,14 +8,16 @@ enum CompanionAPI {
     let exercises: [Lift]?
     let offset: Int?
     let query: String?
-    let after: String?
+    let after: UUID?
   }
 
   private struct Lift: Decodable {
     let name: String
     let sets: Int
     let reps: Int
+    let maxReps: Int?
     let kg: Double
+    var goal: RepTarget { RepTarget(lower: reps, upper: maxReps ?? reps) }
   }
 
   private struct RoutineRow: Encodable {
@@ -34,13 +36,27 @@ enum CompanionAPI {
     let encoder = JSONEncoder()
     encoder.dateEncodingStrategy = .iso8601
     func failure(_ message: String) -> Data {
-      Data("{\"error\":\"\(message)\"}".utf8)
+      (try? encoder.encode(["error": message])) ?? Data()
     }
     guard let request = try? JSONDecoder().decode(Request.self, from: data),
       let db = store.database
     else { return failure("Invalid request or unavailable journal") }
     do {
       switch request.method {
+      case "search_catalog":
+        let offset = request.offset ?? 0
+        guard offset >= 0 else { return failure("Invalid offset") }
+        let matches = ExerciseSearch.suggestions(request.query ?? "", known: [:])
+        return try encoder.encode(["exercises": Array(matches.dropFirst(offset).prefix(25))])
+      case "search_exercises":
+        let offset = request.offset ?? 0
+        guard offset >= 0 else { return failure("Invalid offset") }
+        return try encoder.encode([
+          "exercises": db.summary(matching: request.query ?? "", offset: offset)
+        ])
+      case "training_totals":
+        let totals = store.totals
+        return try encoder.encode(["exercises": totals.count, "sets": totals.values.reduce(0, +)])
       case "list_routines":
         let offset = request.offset ?? 0
         guard offset >= 0 else { return failure("Invalid offset") }
@@ -50,7 +66,7 @@ enum CompanionAPI {
         return try encoder.encode(["routines": rows])
       case "list_workouts":
         var cursor: SessionRow?
-        if let after = request.after {
+        if let after = request.after?.uuidString {
           guard let workout = try db.workout(id: after), let end = workout.ended else {
             return failure("Invalid cursor")
           }
@@ -70,7 +86,7 @@ enum CompanionAPI {
         guard let name = request.name, valid(name), let lifts = request.exercises,
           (1...80).contains(lifts.count),
           lifts.allSatisfy({
-            valid($0.name) && (1...50).contains($0.sets) && (1...9999).contains($0.reps)
+            valid($0.name) && (1...50).contains($0.sets) && $0.goal.isValid
               && (0...100000).contains($0.kg)
           })
         else { return failure("Invalid routine name, exercises or set values") }
@@ -83,8 +99,10 @@ enum CompanionAPI {
           name: name,
           exercises: lifts.map { lift in
             Exercise(
-              name: lift.name,
-              sets: (0..<lift.sets).map { _ in Entry(weight: lift.kg, reps: lift.reps) })
+              name: ExerciseSearch.canonical(lift.name) ?? lift.name,
+              sets: (0..<lift.sets).map { _ in
+                Entry(weight: lift.kg, reps: lift.reps, target: lift.goal.isRange ? lift.goal : nil)
+              })
           })
         try store.addRoutine(routine)
         return try encoder.encode(RoutineRow(id: routine.id, name: name, exercises: lifts.count))

@@ -7,19 +7,26 @@ settings:
     SWIFT_VERSION: "5.0"
     OTHER_SWIFT_FLAGS: "$(inherited) -enable-bare-slash-regex"
     TARGETED_DEVICE_FAMILY: "1"
-    CURRENT_PROJECT_VERSION: 3
-    MARKETING_VERSION: "1.0.1"
+    CURRENT_PROJECT_VERSION: 4
+    MARKETING_VERSION: "1.1.0"
     GENERATE_INFOPLIST_FILE: YES
 targets:
   Move:
     type: application
     platform: iOS
     sources: [Move, Shared]
+    entitlements:
+      path: Move/Move.entitlements
+      properties:
+        com.apple.developer.healthkit: true
     info:
       path: Move/Info.plist
       properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CADisableMinimumFrameDurationOnPhone: true
         NSSupportsLiveActivities: true
+        NSHealthUpdateUsageDescription: Save the start and end times of strength workouts you finish in Move to Apple Health.
         NSLocalNetworkUsageDescription: Connect to your desktop companion while you share Move over Wi-Fi.
     dependencies:
       - target: MoveRest
@@ -43,6 +50,8 @@ targets:
     info:
       path: Rest/Info.plist
       properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
   MoveTests:

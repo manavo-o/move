@@ -27,7 +27,11 @@ async def test():
             assert not result.isError, result
             drafts = list(Path(temp).glob("*.txt"))
             assert len(drafts) == 1 and drafts[0].read_text() == "Squat 3x8 @ 62.500 kg\n"
-            for bad in [[], [dict(lift, name="A\nB")], [dict(lift, kg=-1)], [lift] * 81]:
+            result = await client.call_tool("propose_routine", {"exercises": [dict(lift, maxReps=12)]})
+            assert not result.isError, result
+            drafts = list(Path(temp).glob("*.txt"))
+            assert any(file.read_text() == "Squat 3x8-12 @ 62.500 kg\n" for file in drafts)
+            for bad in [[], [dict(lift, maxReps=7)], [dict(lift, name="A\nB")], [dict(lift, kg=-1)], [lift] * 81]:
                 assert (await client.call_tool("propose_routine", {"exercises": bad})).isError
             assert list(Path(temp).glob("*.txt")) == drafts
 

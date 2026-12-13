@@ -358,9 +358,20 @@ struct LiftSummary: Codable, Sendable {
 }
 
 extension Database {
-  func summary() throws -> [LiftSummary] {
+  func summary(matching search: String = "", offset: Int? = nil) throws -> [LiftSummary] {
     var records = [LiftSummary]()
-    try query("SELECT name,SUM(sets),COUNT(*),MAX(weight),MAX(reps) FROM lift GROUP BY name") {
+    var sql = "SELECT name,SUM(sets),COUNT(*),MAX(weight),MAX(reps) FROM lift"
+    var args = [String]()
+    if !search.isEmpty {
+      sql += " WHERE instr(lower(name),lower(?)) > 0"
+      args.append(search)
+    }
+    sql += " GROUP BY name ORDER BY name"
+    if let offset {
+      sql += " LIMIT 25 OFFSET ?"
+      args.append(String(offset))
+    }
+    try query(sql, args) {
       row in
       records.append(
         LiftSummary(

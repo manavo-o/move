@@ -13,6 +13,7 @@ struct WorkoutEditor: View {
   var live: Bool
   @State private var lastWorkout: Workout?
   @State private var priorSets = [String: PreviousSets]()
+  @State private var swapping: Exercise?
   @State private var editingName: Exercise?
   @State private var editingTarget: Entry?
   @State private var picking = false
@@ -59,7 +60,7 @@ struct WorkoutEditor: View {
             editingTarget: $editingTarget,
             editName: {
               editing = false
-              editingName = exercise
+              if live { swapping = exercise } else { editingName = exercise }
             }
           ) {
             workout.exercises.removeAll { $0.id == exercise.id }
@@ -70,7 +71,7 @@ struct WorkoutEditor: View {
           Button("Discard Workout", role: .destructive) { discard = true }
         }
       }
-      .task(id: [workout.name] + workout.exercises.map(\.historyKey)) {
+      .task(id: [workout.name, String(store.revision)] + workout.exercises.map(\.historyKey)) {
         guard let url = store.database?.url else { return }
         let name = workout.name
         let names = Set(workout.exercises.map(\.historyKey))
@@ -94,6 +95,11 @@ struct WorkoutEditor: View {
         if let result, !Task.isCancelled {
           lastWorkout = result.0
           priorSets = result.1
+        }
+      }
+      .sheet(item: $swapping) { original in
+        SwapPicker(original: original) { name in
+          workout.swapRemaining(original.id, to: name)
         }
       }
       .sheet(item: $editingName) { original in
@@ -363,7 +369,10 @@ struct ExerciseSection: View {
         }
         Spacer()
         Menu {
-          if !live {
+          if live {
+            Button("Swap Exercise", systemImage: "arrow.triangle.2.circlepath", action: editName)
+              .disabled(exercise.sets.allSatisfy(\.done))
+          } else {
             Button("Edit Name", systemImage: "pencil", action: editName)
           }
           if let first = exercise.sets.first {

@@ -1,0 +1,105 @@
+import HealthKit
+import SwiftUI
+
+@MainActor @Observable final class HealthExport {
+  private let health = HKHealthStore()
+  private let type = HKObjectType.workoutType()
+  private(set) var busy = false
+  private(set) var issue: String?
+
+  func enable(_ store: Store) async {
+    guard !busy else { return }
+    busy = true
+    defer { busy = false }
+    do {
+      try await health.requestAuthorization(toShare: [type], read: [])
+      try checkPermission()
+      store.journal.healthQueue = []
+      issue = nil
+    } catch { issue = error.localizedDescription }
+  }
+
+  private func checkPermission() throws {
+    guard health.authorizationStatus(for: type) == .sharingAuthorized else {
+      throw DatabaseError(errorDescription: "Allow Move to write Workouts in Health settings.")
+    }
+  }
+
+  func disable(_ store: Store) {
+    store.journal.healthQueue = nil
+    issue = nil
+  }
+
+  func flush(_ store: Store) {
+    guard !busy, store.journal.healthQueue?.first != nil else { return }
+    busy = true
+    Task {
+      defer { busy = false }
+      issue = nil
+      do { try await Self.drain(store, write: write) } catch { issue = error.localizedDescription }
+    }
+  }
+
+  static func drain(_ store: Store, write: (UUID, Date, Date) async throws -> Void) async throws {
+    guard let database = store.database else {
+      throw DatabaseError(errorDescription: "Journal unavailable.")
+    }
+    while let id = store.journal.healthQueue?.first {
+      if let workout = try database.workout(id: id.uuidString), let end = workout.ended {
+        try await write(id, workout.started, end)
+      }
+      store.journal.healthQueue?.removeAll { $0 == id }
+    }
+  }
+
+  private func write(_ id: UUID, start: Date, end: Date) async throws {
+    try checkPermission()
+    let config = HKWorkoutConfiguration()
+    config.activityType = .traditionalStrengthTraining
+    let builder = HKWorkoutBuilder(healthStore: health, configuration: config, device: nil)
+    do {
+      try await builder.beginCollection(at: start)
+      try await builder.addMetadata([
+        HKMetadataKeySyncIdentifier: id.uuidString, HKMetadataKeySyncVersion: 1,
+      ])
+      try await builder.endCollection(at: end)
+      _ = try await builder.finishWorkout()
+    } catch {
+      builder.discardWorkout()
+      throw error
+    }
+  }
+}
+
+struct HealthSettings: View {
+  @Environment(Store.self) private var store
+  @Environment(HealthExport.self) private var health
+
+  var body: some View {
+    if HKHealthStore.isHealthDataAvailable() {
+      Section {
+        Toggle(
+          isOn: Binding(
+            get: { store.journal.healthQueue != nil },
+            set: { enabled in
+              if enabled { Task { await health.enable(store) } } else { health.disable(store) }
+            }
+          )
+        ) {
+          Label("Save to Apple Health", systemImage: "heart.fill")
+        }.disabled(health.busy)
+        if let issue = health.issue {
+          Text(issue).font(.footnote).foregroundStyle(.secondary)
+        }
+        if let queue = store.journal.healthQueue, !queue.isEmpty {
+          Button("Retry Pending Workouts (\(queue.count))") { health.flush(store) }
+            .disabled(health.busy)
+        }
+      } footer: {
+        Text(
+          "Saves new strength workouts with start and end times only. Move never reads Health data. Deleting a workout in Move keeps its Health copy. Turning this off clears pending exports."
+        )
+      }
+    }
+  }
+}

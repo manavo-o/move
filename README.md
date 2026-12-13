@@ -11,9 +11,19 @@ Open Move.xcodeproj in Xcode 27.2 and run the Move scheme on an iPhone with iOS 
 - In a workout, shared targets appear beside the exercise name. Mixed targets appear by set. Previous shows the matching set from your last session with that lift across routines. Tap the last workout to review all its sets.
 - Weight and actual reps start blank, including when repeating a workout or adding a set. Leave weight blank for bodyweight. For a fixed target, checking an empty rep field accepts the target. For a range, enter the reps you did, even if outside the target. Resuming a workout preserves entered values.
 - Check off completed sets. Minimize a session to resume it later. Finishing saves only checked sets.
+- During a workout, use an exercise’s **••• → Swap Exercise**. Completed sets stay with the original movement. Unchecked sets keep their targets and clear entered weight and results. The saved routine stays unchanged. Search by name or alias to choose a replacement with the same units. The catalog works offline. On supported devices Apple Intelligence can highlight one alternative from the shortlist.
+- In History, open a workout and tap **Edit** to correct its title, weights, reps or seconds, add or remove sets, or add or remove exercises. Save updates Progress and previous results. Cancel discards the draft. Dates and the session ID stay fixed. An older backup with different results for that ID will conflict during import.
 - Tap the gear to change weekly frequency, display units, rest duration, and workout haptics. The goal counts completed workouts in the local calendar week.
 - Import one line per exercise, such as `Bench Press 3x8 @ 100 lb`. The structured parser works offline. Free-form notes use Foundation Models when available. Review all extracted values before saving.
 - History lets you search across workout and exercise names and repeat a workout. Progress shows best set weight or repetitions per session and primary muscle group totals across all logged workouts.
+
+## Apple Health
+
+Enable **Save to Apple Health** in Settings and allow Move to write workouts. Move sends only newly finished, positive-duration strength sessions and their start and end times. It requests no read access, estimates no calories, and skips imports and older history. Minimized time counts toward duration.
+
+Move saves locally first. Pending exports survive a restart and retry when the app becomes active or another workout finishes. You can also retry in Settings. Turning the switch off clears pending exports. Editing sets or deleting a workout in Move leaves the Apple Health copy alone. To remove it, use Health.
+
+For device builds, enable HealthKit for the app’s signing identifier and use a matching provisioning profile. Verify authorization, denial, retry and a single exported workout in Health on an iPhone.
 
 ## Saving and restoring workout history
 
@@ -87,7 +97,9 @@ Use a trusted Mac on the same IPv4 Wi-Fi network as your iPhone. The Python comp
    }
    ```
 
-Try asking for your last squat workout, or ask to save a routine called Friday with three sets of eight squats at 60 kg. The tools are `list_routines`, `list_workouts`, `get_workout` and `create_routine`. Reads cover saved routines and completed sessions. Each exercise in a new routine has one name, set count, kg and rep count (seconds for planks). Creation saves immediately. Duplicate routine names are rejected. The companion cannot delete, overwrite, start or finish workouts. Check the list before retrying an interrupted write.
+Try asking for your last squat workout, or ask to save a routine called Friday with three sets of eight squats at 60 kg. Use `list_routines`, `list_workouts` and `get_workout` for saved routines and completed sessions. `search_catalog` finds built-in names and aliases. `search_exercises` returns completed exercise summaries and `training_totals` counts distinct movements and sets. Both searches accept a query and a zero-based offset for pages of 25.
+
+For `create_routine` and offline `propose_routine`, use `{"name":"Squat","sets":3,"kg":60,"reps":8,"maxReps":12}` for 8–12 reps. Omit `maxReps` for fixed counts. Planks use seconds. Known aliases resolve to catalog names. `get_workout` returns ranges in each set’s `target` with `lower` and `upper` bounds. Creation saves immediately. Duplicate routine names are rejected. The companion cannot delete, overwrite, start or finish workouts. Check the list before retrying an interrupted write.
 
 Tap Stop Sharing, leave this screen or background Move to revoke access. Each start generates a fresh key. Repeat step 3 for each session. The companion rereads `~/.move/session` (owner-only permissions) on every call. The key protects requests and responses with AES-GCM and a fresh challenge per connection. Anyone with the code and network access can use the current permissions. Your MCP client may send workout data to its model provider. Guest Wi-Fi isolation or a firewall can block pairing.
 

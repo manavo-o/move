@@ -10,6 +10,8 @@ extension Color {
 }
 
 @main struct MoveApp: App {
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var health = HealthExport()
   @State private var store = MoveApp.makeStore()
   private static func makeStore() -> Store {
     #if DEBUG
@@ -58,7 +60,11 @@ extension Color {
         Text(store.error ?? "")
       }
       .modifier(WorkoutFeedback(finishedCount: store.finishes))
-      .environment(store).tint(.ember)
+      .environment(store).environment(health).tint(.ember)
+      .onChange(of: scenePhase, initial: true) {
+        if scenePhase == .active { health.flush(store) }
+      }
+      .onChange(of: store.finishes) { health.flush(store) }
     }
   }
 }
@@ -287,6 +293,7 @@ struct SettingsView: View {
           Label("MCP Companion", systemImage: "desktopcomputer")
         }
         SummaryExport()
+        HealthSettings()
       }.navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
         .toolbar { Button("Done") { dismiss() } }
     }.presentationDetents(

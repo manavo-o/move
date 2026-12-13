@@ -96,7 +96,8 @@ struct History: View {
 
 struct WorkoutDetail: View {
   @Environment(Store.self) var store
-  let workout: Workout
+  @State var workout: Workout
+  @State private var editing = false
   var allowRepeat = true
   var body: some View {
     List {
@@ -131,6 +132,12 @@ struct WorkoutDetail: View {
         }
       }
     }.navigationTitle("Workout Details").navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        if allowRepeat { Button("Edit") { editing = true } }
+      }
+      .sheet(isPresented: $editing) {
+        HistoryEditor(draft: workout) { workout = $0 }
+      }
   }
 }
 

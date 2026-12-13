@@ -18,7 +18,7 @@ struct RoutineImport {
     let standard =
       /^(.+?)\s+(\d+)\s*[xX×]\s*(\d+)(?:\s*[-–]\s*(\d+))?(?:\s*@?\s*(\d+(?:[.,]\d+)?)\s*(kg|lbs?)?)?$/
       .ignoresCase()
-    let weighted = /^(.+?)\s+(\d+(?:[.,]\d+)?)\s*(kg|lbs?)\s*[x×]\s*(\d+)(?:\s*[x×]\s*(\d+))?$/
+    let weighted = /^(.+?)\s+(\d+(?:[.,]\d+)?)\s*(kg|lbs?)\s*[x×]\s*(\d+(?:\s*[-–]\s*\d+)?)(?:\s*[x×]\s*(\d+))?$/
       .ignoresCase()
     return text.split(whereSeparator: \.isNewline).compactMap { raw in
       var line = raw.trimmingCharacters(in: .whitespaces)

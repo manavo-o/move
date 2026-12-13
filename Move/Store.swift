@@ -98,6 +98,7 @@ struct Journal: Codable {
     Workout.routine("Bodyweight", ["Push-Up", "Squat", "Reverse Lunge", "Glute Bridge"]),
   ]
   var active: Workout?
+  var healthQueue: [UUID]?
   var goal = 3
   var rest = 90
   var pounds = Locale.current.measurementSystem == .us
@@ -111,6 +112,7 @@ struct Journal: Codable {
       workout.exercises[i].sets.removeAll { !$0.done }
     }
     workout.exercises.removeAll { $0.sets.isEmpty }
+    if date > workout.started { healthQueue?.append(workout.id) }
     active = nil
     return workout
   }

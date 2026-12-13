@@ -4,7 +4,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 import live
 
@@ -24,6 +24,17 @@ class DraftExercise(BaseModel):
     sets: int = Field(ge=1, le=50)
     reps: int = Field(ge=1, le=9999)
     kg: float = Field(ge=0, le=100000)
+    maxReps: int | None = Field(default=None, ge=1, le=9999, description="Inclusive upper bound, reps is the lower bound")
+
+    @model_validator(mode="after")
+    def validate_range(self):
+        if self.maxReps is not None and self.maxReps < self.reps:
+            raise ValueError("maxReps must be at least reps")
+        return self
+
+    @property
+    def target(self) -> str:
+        return f"{self.reps}-{self.maxReps}" if self.maxReps and self.maxReps != self.reps else str(self.reps)
 
 
 def build_server(snapshot: Path, drafts: Path | None = None) -> FastMCP:
@@ -51,7 +62,7 @@ def build_server(snapshot: Path, drafts: Path | None = None) -> FastMCP:
             if not 1 <= len(exercises) <= 80:
                 raise ValueError("Include 1–80 exercises")
             text = "".join(
-                f"{item.name} {item.sets}x{item.reps} @ {item.kg:.3f} kg\n"
+                f"{item.name} {item.sets}x{item.target} @ {item.kg:.3f} kg\n"
                 for item in exercises
             )
             if len(text.encode()) > 32768:
@@ -67,6 +78,18 @@ def build_server(snapshot: Path, drafts: Path | None = None) -> FastMCP:
 def live_server() -> FastMCP:
     server = FastMCP("Move Live")
 
+    @server.tool(description="Search Move’s built-in exercise names and aliases, 25 per page.")
+    def search_catalog(query: str = "", offset: int = 0) -> dict[str, Any]:
+        return live.call("search_catalog", query=query, offset=offset)
+
+    @server.tool(description="Find completed exercise summaries by name, 25 per page. Weights in kg, plank reps in seconds.")
+    def search_exercises(query: str = "", offset: int = 0) -> dict[str, Any]:
+        return live.call("search_exercises", query=query, offset=offset)
+
+    @server.tool(description="Count distinct exercises and completed sets in History.")
+    def training_totals() -> dict[str, Any]:
+        return live.call("training_totals")
+
     @server.tool(description="List saved routines, 25 per page. Use get_workout for details.")
     def list_routines(offset: int = 0) -> dict[str, Any]:
         return live.call("list_routines", offset=offset)
@@ -75,7 +98,7 @@ def live_server() -> FastMCP:
     def list_workouts(query: str = "", after: UUID | None = None) -> dict[str, Any]:
         return live.call("list_workouts", query=query, after=str(after).upper() if after else None)
 
-    @server.tool(description="Read a saved routine or completed workout. Weight is kg, plank reps are seconds.")
+    @server.tool(description="Read a saved routine or completed workout. Weight is kg, plank reps are seconds. Optional target contains lower and upper bounds.")
     def get_workout(id: UUID) -> dict[str, Any]:
         return live.call("get_workout", id=str(id))
 
@@ -83,7 +106,7 @@ def live_server() -> FastMCP:
     def create_routine(name: str, exercises: list[DraftExercise]) -> dict[str, Any]:
         if not 1 <= len(exercises) <= 80:
             raise ValueError("Include 1–80 exercises")
-        return live.call("create_routine", name=name.strip(), exercises=[item.model_dump() for item in exercises])
+        return live.call("create_routine", name=name.strip(), exercises=[item.model_dump(exclude_none=True) for item in exercises])
 
     return server
 

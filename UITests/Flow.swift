@@ -450,3 +450,52 @@ extension Flow {
     XCTAssertTrue(renamed.waitForExistence(timeout: 4))
   }
 }
+
+extension Flow {
+  @MainActor func testSwapAndCorrectHistory() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.buttons["Start Workout"].tap()
+    app.buttons["Complete set 1"].firstMatch.tap()
+    app.buttons["Skip"].firstMatch.tap()
+    app.buttons["Options for Squat"].firstMatch.tap()
+    app.buttons["Swap Exercise"].firstMatch.tap()
+    let search = app.searchFields.firstMatch
+    XCTAssertTrue(search.waitForExistence(timeout: 5))
+    search.tap()
+    search.typeText("goblet")
+    app.buttons["Goblet Squat"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Options for Goblet Squat"].waitForExistence(timeout: 5))
+    app.buttons["Finish"].tap()
+    app.buttons["Finish Workout"].tap()
+    XCTAssertTrue(app.buttons["Minimize"].waitForNonExistence(timeout: 5))
+    app.tabBars.buttons["History"].tap()
+    app.staticTexts["Full Body"].firstMatch.tap()
+    app.buttons["Edit"].firstMatch.tap()
+    app.buttons["Add Set"].firstMatch.tap()
+    app.buttons["Save"].tap()
+    XCTAssertTrue(app.buttons["Repeat Workout"].waitForExistence(timeout: 5))
+    XCTAssertEqual(app.staticTexts.matching(identifier: "8 reps").count, 2)
+  }
+}
+
+extension Flow {
+  @MainActor func testHealthExportStartsOffAndNewRoutineIsReachable() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.buttons["Settings"].tap()
+    let toggle = app.switches["Save to Apple Health"].firstMatch
+    if !toggle.isHittable { app.swipeUp() }
+    XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+    XCTAssertEqual(toggle.value as? String, "0")
+    app.buttons["Done"].tap()
+    app.swipeUp()
+    app.buttons["New Routine"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Add Exercise"].waitForExistence(timeout: 5))
+    app.buttons["Cancel"].tap()
+  }
+}

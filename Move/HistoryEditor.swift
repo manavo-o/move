@@ -1,0 +1,113 @@
+import SwiftUI
+
+extension Store {
+  func replaceSession(_ workout: Workout) throws {
+    let record = try HistoryRecord.from(workout)
+    try record.validate()
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    guard try encoder.encode(record).count <= HistoryRecord.byteLimit,
+      workout.exercises.allSatisfy({ $0.sets.allSatisfy(\.done) })
+    else { throw DatabaseError(errorDescription: "Check the completed sets and workout size.") }
+    guard let database else { throw DatabaseError(errorDescription: "Journal unavailable.") }
+    let id = workout.id.uuidString
+    try database.transaction {
+      guard let saved = try database.workout(id: id), saved.started == workout.started,
+        saved.ended == workout.ended
+      else { throw DatabaseError(errorDescription: "The original session is unavailable.") }
+      try database.delete(id)
+      try database.insert(workout)
+    }
+    refresh()
+  }
+}
+
+struct HistoryEditor: View {
+  @Environment(Store.self) private var store
+  @Environment(\.dismiss) private var dismiss
+  @State var draft: Workout
+  @State private var error: String?
+  @State private var adding = false
+  let saved: (Workout) -> Void
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        TextField("Workout name", text: $draft.name)
+        ForEach($draft.exercises) { $lift in
+          Section {
+            ForEach($lift.sets) { $entry in
+              ViewThatFits(in: .horizontal) {
+                HStack { fields($entry, timed: lift.timed) }
+                VStack { fields($entry, timed: lift.timed) }
+              }
+            }.onDelete { lift.sets.remove(atOffsets: $0) }
+            Button("Add Set", systemImage: "plus") {
+              var next = lift.sets.last ?? Entry(done: true)
+              next.id = UUID()
+              lift.sets.append(next)
+            }.disabled(lift.sets.count >= 50)
+          } header: {
+            HStack {
+              Text(lift.name)
+              Spacer()
+              Button("Remove \(lift.name)", systemImage: "trash", role: .destructive) {
+                draft.exercises.removeAll { $0.id == lift.id }
+              }.labelStyle(.iconOnly).frame(minHeight: 44)
+            }
+          }
+        }
+        Button("Add Exercise", systemImage: "plus") { adding = true }
+          .disabled(draft.exercises.count >= 80)
+      }
+      .navigationTitle("Edit Workout").navigationBarTitleDisplayMode(.inline)
+      .scrollDismissesKeyboard(.interactively)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save") {
+            do {
+              try store.replaceSession(draft)
+              saved(draft)
+              dismiss()
+            } catch { self.error = error.localizedDescription }
+          }.disabled(draft.exercises.isEmpty || draft.exercises.contains { $0.sets.isEmpty })
+        }
+      }
+      .sheet(isPresented: $adding) {
+        ExercisePicker { name in
+          draft.exercises.append(Exercise(name: name, sets: [Entry(reps: 0, done: true)]))
+        }
+      }
+      .alert(
+        "Couldn’t Save", isPresented: Binding(get: { error != nil }, set: { _ in error = nil })
+      ) {
+        Button("OK") {}
+      } message: {
+        Text(error ?? "")
+      }
+    }
+  }
+
+  @ViewBuilder private func fields(_ entry: Binding<Entry>, timed: Bool) -> some View {
+    let scale = store.journal.scale
+    LabeledContent(store.journal.unit) {
+      TextField(
+        "0",
+        value: Binding<Double?>(
+          get: { entry.wrappedValue.weight * scale },
+          set: { entry.wrappedValue.weight = ($0 ?? 0) / scale }
+        ), format: .number.precision(.fractionLength(0...2))
+      ).keyboardType(.decimalPad)
+    }
+    LabeledContent(timed ? "Seconds" : "Reps") {
+      TextField(
+        "0",
+        value: Binding<Int?>(
+          get: { entry.wrappedValue.reps },
+          set: { entry.wrappedValue.reps = $0 ?? 0 }
+        ), format: .number.grouping(.never)
+      ).keyboardType(.numberPad)
+    }
+  }
+}
