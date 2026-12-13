@@ -10,7 +10,8 @@ import sys
 import tempfile
 import time
 
-ROOT = Path.home() / "Library/Application Support/MoveSigning"
+SIGNING = Path.home() / "Library/Application Support/MoveSigning"
+ROOT = SIGNING
 CACHE = Path.home() / "Library/Developer/Xcode/UserData/Provisioning Profiles"
 BACKUP = ROOT / "Backup"
 STATE = ROOT / "installed.json"
@@ -207,8 +208,8 @@ if __name__ == "__main__":
     os.umask(0o077)
     ROOT.mkdir(parents=True, exist_ok=True)
     os.chdir(ROOT)
-    with (ROOT / "refresh.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with (SIGNING / "refresh.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
         RELEASES.mkdir(exist_ok=True)
         BACKUP.mkdir(exist_ok=True)
         print(datetime.now().isoformat(), flush=True)
