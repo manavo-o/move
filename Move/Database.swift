@@ -19,7 +19,6 @@ struct DatabaseError: LocalizedError {
   var errorDescription: String?
 }
 
-// The writer belongs to Store. Charts open an independent read-only WAL snapshot.
 final class Database {
   private var connection: OpaquePointer?
   let url: URL
@@ -88,8 +87,6 @@ final class Database {
   private func query(
     _ sql: String, _ args: [String] = [], row: (OpaquePointer) throws -> Void = { _ in }
   ) throws {
-    // Queries are fixed SQL strings with bound values. Check out the statement
-    // so nested reads on this connection cannot reset an active cursor.
     let statement: OpaquePointer
     if let cached = statements.removeValue(forKey: sql) {
       statement = cached
@@ -168,7 +165,6 @@ final class Database {
     }
   }
 
-  // A single SELECT holds one consistent snapshot while the caller streams the rows.
   func forEachWorkout(_ visit: (Workout) throws -> Void) throws {
     let decoder = JSONDecoder()
     try query("SELECT payload FROM session ORDER BY ended, id") { row in
@@ -177,7 +173,6 @@ final class Database {
     }
   }
 
-  // Copy validated rows and their lift index directly. Decode only colliding IDs.
   func mergePreview(_ url: URL, matches: (Workout, Workout) throws -> Bool) throws -> Int {
     try query("ATTACH DATABASE ? AS preview", [url.path])
     defer { try? execute("DETACH DATABASE preview") }
@@ -298,8 +293,6 @@ final class Database {
     return counts
   }
 
-  // Stream ordered points into time buckets. Preserve both extrema, the first
-  // and last samples, and never allocate an array proportional to the history.
   func series(name: String, since: Date, reps: Bool, buckets: Int = 130) throws -> [LiftPoint] {
     try execute("BEGIN")
     defer { try? execute("ROLLBACK") }

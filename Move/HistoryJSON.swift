@@ -1,6 +1,5 @@
 import Foundation
 
-// Frame objects without loading a top-level JSON array into memory.
 struct HistoryJSON {
   private(set) var line = 1
   private var array = false

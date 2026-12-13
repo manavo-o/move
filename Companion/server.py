@@ -1,4 +1,3 @@
-"""Serve a Move summary or a live iPhone session over MCP stdio."""
 import argparse
 from pathlib import Path
 from typing import Any
@@ -31,27 +30,24 @@ def build_server(snapshot: Path, drafts: Path | None = None) -> FastMCP:
     records = TypeAdapter(list[Summary]).validate_json(snapshot.read_bytes())
     server = FastMCP("Move")
 
-    @server.tool()
+    @server.tool(description="Find exercise summaries by name. Pages contain up to 25 rows. Planks use seconds.")
     def search_exercises(query: str = "", offset: int = 0) -> list[Summary]:
-        """Find exercise summaries by name. Pages contain up to 25 rows. Planks use seconds."""
         if offset < 0:
             raise ValueError("Offset must be nonnegative")
         needle = query.strip().casefold()
         matches = [row for row in records if needle in row.exercise.casefold()]
         return matches[offset : offset + 25]
 
-    @server.tool()
+    @server.tool(description="Return total exercise names and completed sets in this snapshot.")
     def training_totals() -> dict[str, int]:
-        """Return total exercise names and completed sets in this snapshot."""
         return {"exercises": len(records), "sets": sum(row.sets for row in records)}
 
     if drafts is not None:
         if not drafts.is_dir():
             raise ValueError("Choose an existing drafts folder")
 
-        @server.tool()
+        @server.tool(description="Create a new text draft for review in Move. Use kg and seconds for planks.")
         def propose_routine(exercises: list[DraftExercise]) -> str:
-            """Create a new text draft for review in Move. Use kg and seconds for planks."""
             if not 1 <= len(exercises) <= 80:
                 raise ValueError("Include 1–80 exercises")
             text = "".join(
@@ -71,24 +67,20 @@ def build_server(snapshot: Path, drafts: Path | None = None) -> FastMCP:
 def live_server() -> FastMCP:
     server = FastMCP("Move Live")
 
-    @server.tool()
+    @server.tool(description="List saved routines, 25 per page. Use get_workout for details.")
     def list_routines(offset: int = 0) -> dict[str, Any]:
-        """List saved routines, 25 per page. Use get_workout for details."""
         return live.call("list_routines", offset=offset)
 
-    @server.tool()
+    @server.tool(description="Search completed workouts by workout or exercise. Pass the last ID for the next 40.")
     def list_workouts(query: str = "", after: UUID | None = None) -> dict[str, Any]:
-        """Search completed workouts by workout or exercise. Pass the last ID for the next 40."""
         return live.call("list_workouts", query=query, after=str(after).upper() if after else None)
 
-    @server.tool()
+    @server.tool(description="Read a saved routine or completed workout. Weight is kg, plank reps are seconds.")
     def get_workout(id: UUID) -> dict[str, Any]:
-        """Read a saved routine or completed workout. Weight is kg, plank reps are seconds."""
         return live.call("get_workout", id=str(id))
 
-    @server.tool()
+    @server.tool(description="Save a new uniquely named routine on iPhone. Requires write access. Use kg and seconds for planks.")
     def create_routine(name: str, exercises: list[DraftExercise]) -> dict[str, Any]:
-        """Save a new uniquely named routine on iPhone. Requires write access. Use kg and seconds for planks."""
         if not 1 <= len(exercises) <= 80:
             raise ValueError("Include 1–80 exercises")
         return live.call("create_routine", name=name.strip(), exercises=[item.model_dump() for item in exercises])

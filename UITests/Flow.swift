@@ -334,8 +334,6 @@ extension Flow {
     XCTAssertTrue(app.buttons["Skip"].waitForExistence(timeout: 6))
     let countdown = app.staticTexts["restCountdown"]
     XCTAssertTrue(countdown.waitForExistence(timeout: 5))
-    // The original 90-second countdown is already below 1:30. Wait for
-    // the asynchronously delivered intent before capturing the result.
     let extended = XCTNSPredicateExpectation(
       predicate: NSPredicate(format: "label MATCHES %@", "1:[3-5][0-9]"), object: countdown)
     let result = XCTWaiter.wait(for: [extended], timeout: 8)

@@ -181,7 +181,6 @@ extension JournalTests {
     XCTAssertEqual(core.duration, 1800)
     XCTAssertEqual(core.completed.map(\.reps), [45, 5])
     XCTAssertEqual(core.completed.last?.weight, 80)
-    // Preserve a trailing empty Notes column when tab-delimited.
     let tabbed = strong.replacingOccurrences(of: ";", with: "\t")
     try Data(tabbed.utf8).write(to: file)
     XCTAssertEqual(try HistoryImport.run(file: file, database: db, defaultPounds: true).skipped, 2)

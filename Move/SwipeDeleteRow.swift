@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// The list owns the outside corners. Only the contents and action move.
 struct SwipeDeleteRow<ID: Hashable, Label: View>: View {
   let id: ID
   @Binding var open: ID?
@@ -61,12 +60,10 @@ struct SwipeDeleteRow<ID: Hashable, Label: View>: View {
         switch pan.state {
         case .began, .changed:
           if let open, open != id { settle(false) }
-          // Follow the finger until the action is visible, then ease into overdrag.
           let extra = max(0, distance - width)
           drag = min(width, max(0, distance)) + 32 * extra / (extra + 80)
         case .ended:
           let velocity = -sign * pan.velocity(in: pan.view).x
-          // Bound momentum so a short drag cannot expose a destructive action.
           let projection = min(10, max(-10, velocity * 0.06))
           settle(distance + projection > width / 2)
         default:
@@ -77,7 +74,6 @@ struct SwipeDeleteRow<ID: Hashable, Label: View>: View {
     .onGeometryChange(for: CGFloat?.self) { proxy in
       open == id ? proxy.frame(in: .global).minY : nil
     } action: { current in
-      // Ignore fractional layout changes as the action settles.
       if let current, let openedAt, abs(current - openedAt) > 2, open == id {
         settle(false)
       } else if current == nil || openedAt == nil {

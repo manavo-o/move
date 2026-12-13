@@ -3,8 +3,6 @@ import Foundation
 import Network
 import Observation
 
-// Network callbacks and Store mutations share the main queue. Each connection
-// carries one request, bound to a fresh challenge so captured writes cannot replay.
 @Observable final class CompanionSession {
   private(set) var code: String?
   private(set) var error: String?

@@ -1,7 +1,6 @@
 import CryptoKit
 import Foundation
 
-// Strong and Hevy put one set on each row. Keep only the current session in memory.
 final class WorkoutCSV {
   let delimiter: Character
   let columns: [String: Int]

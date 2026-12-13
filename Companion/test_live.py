@@ -1,4 +1,3 @@
-"""macOS integration test. No device, real journal, or saved pairing required."""
 import asyncio
 import base64
 import os

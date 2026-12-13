@@ -1,6 +1,5 @@
 import Foundation
 
-// Only the file URLs cross actors. Review and commit each use their own connection.
 final class HistoryStage: Sendable {
   let folder: URL
   let original: URL
@@ -23,7 +22,6 @@ final class HistoryStage: Sendable {
     Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: temporary) }
   }
 
-  // A provider may require a full download. Hold at most one block during the copy.
   private static func copySource(_ file: URL, to destination: URL) throws {
     let input = try FileHandle(forReadingFrom: file)
     defer { try? input.close() }

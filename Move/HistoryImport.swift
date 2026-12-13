@@ -1,7 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-// A deliberately small interchange format. Only session IDs cross the file boundary.
 struct HistoryRecord: Codable, Equatable {
   static let byteLimit = 256 * 1024
   struct Lift: Codable, Equatable {
@@ -21,8 +20,6 @@ struct HistoryRecord: Codable, Equatable {
   let ended: Date
   let exercises: [Lift]
 
-  // Foundation's ISO 8601 strategy drops fractional seconds. Keep exact dates for
-  // duplicate detection and duration calculations while retaining readable timestamps.
   var startedReferenceSeconds: Double?
   var endedReferenceSeconds: Double?
 

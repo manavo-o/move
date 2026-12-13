@@ -128,7 +128,6 @@ struct WorkoutEditor: View {
         guard let field = note.object as? UITextField,
           field.keyboardType == .decimalPad || field.keyboardType == .numberPad
         else { return }
-        // Defer until the tap gesture has finished positioning the insertion point.
         DispatchQueue.main.async {
           if field.isFirstResponder { field.selectAll(nil) }
         }
@@ -415,8 +414,6 @@ struct RestBar: View {
   }
 }
 
-// Keep bindings valid through the sheet dismissal animation after the journal
-// moves the active workout to history.
 struct ActiveEditor: View {
   @Environment(Store.self) var store
   @State var session: Workout

@@ -1,4 +1,3 @@
-/// Catalog of exercise muscle groups and common strength exercises.
 enum Catalog {
   static let groups: [String] = [
     "Chest",
@@ -10,7 +9,6 @@ enum Catalog {
   ]
 
   static let exercises: [String: String] = [
-    // MARK: - Chest
     "Bench Press": "Chest",
     "Incline Bench Press": "Chest",
     "Decline Bench Press": "Chest",
@@ -82,7 +80,6 @@ enum Catalog {
     "Resistance Band Chest Fly": "Chest",
     "Medicine Ball Chest Pass": "Chest",
 
-    // MARK: - Back
     "Deadlift": "Back",
     "Dumbbell Row": "Back",
     "Lat Pulldown": "Back",
@@ -150,7 +147,6 @@ enum Catalog {
     "Resistance Band Seated Row": "Back",
     "Resistance Band Bent-Over Row": "Back",
 
-    // MARK: - Shoulders
     "Shoulder Press": "Shoulders",
     "Overhead Press": "Shoulders",
     "Dumbbell Shoulder Press": "Shoulders",
@@ -224,7 +220,6 @@ enum Catalog {
     "Kettlebell Clean and Press": "Shoulders",
     "Kettlebell Snatch": "Shoulders",
 
-    // MARK: - Arms
     "Biceps Curl": "Arms",
     "Triceps Pushdown": "Arms",
     "Hammer Curl": "Arms",
@@ -291,7 +286,6 @@ enum Catalog {
     "Resistance Band Triceps Pushdown": "Arms",
     "Resistance Band Overhead Triceps Extension": "Arms",
 
-    // MARK: - Legs
     "Squat": "Legs",
     "Leg Press": "Legs",
     "Romanian Deadlift": "Legs",
@@ -392,7 +386,6 @@ enum Catalog {
     "Sled Pull": "Legs",
     "Reverse Sled Drag": "Legs",
 
-    // MARK: - Core
     "Plank": "Core",
     "Side Plank": "Core",
     "Crunch": "Core",
@@ -470,7 +463,6 @@ enum Catalog {
   ]
 
   static let aliases: [String: [String]] = [
-    // Chest
     "Bench Press": [
       "Flat Bench Press", "Barbell Bench Press", "BB Bench Press", "Flat Barbell Bench Press",
     ],
@@ -488,7 +480,6 @@ enum Catalog {
     "Dumbbell Floor Press": ["DB Floor Press"],
     "Dumbbell Pullover": ["DB Pullover"],
 
-    // Back
     "Deadlift": ["Conventional Deadlift", "Barbell Deadlift", "DL"],
     "Sumo Deadlift": ["Sumo DL"],
     "Trap Bar Deadlift": ["Hex Bar Deadlift"],
@@ -508,7 +499,6 @@ enum Catalog {
     "Meadows Row": ["Landmine Meadows Row"],
     "Reverse Hyperextension": ["Reverse Hyper"],
 
-    // Shoulders
     "Shoulder Press": ["Barbell Shoulder Press", "Seated Shoulder Press"],
     "Overhead Press": [
       "OHP", "Barbell Overhead Press", "Military Press", "Strict Press", "Standing Overhead Press",
@@ -533,7 +523,6 @@ enum Catalog {
     "Handstand Push-Up": ["HSPU"],
     "Clean and Press": ["Barbell Clean and Press", "C&P"],
 
-    // Arms
     "Biceps Curl": [
       "Bicep Curl", "Dumbbell Curl", "Dumbbell Biceps Curl", "DB Curl", "Standing Biceps Curl",
     ],
@@ -556,7 +545,6 @@ enum Catalog {
     "JM Press": ["J.M. Press"],
     "Triceps Kickback": ["Dumbbell Kickback", "Tricep Kickback"],
 
-    // Legs
     "Squat": ["Back Squat", "Barbell Squat", "Barbell Back Squat", "BB Squat"],
     "Front Squat": ["Barbell Front Squat"],
     "Goblet Squat": ["Dumbbell Goblet Squat", "Kettlebell Goblet Squat"],
@@ -580,7 +568,6 @@ enum Catalog {
     "Kettlebell Swing": ["KB Swing", "Two-Hand Kettlebell Swing", "Russian Kettlebell Swing"],
     "Power Clean": ["Barbell Power Clean"],
 
-    // Core
     "Plank": ["Forearm Plank", "Front Plank"],
     "Side Plank": ["Lateral Plank"],
     "Crunch": ["Ab Crunch", "Floor Crunch"],

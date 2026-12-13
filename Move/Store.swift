@@ -11,10 +11,9 @@ struct RepTarget: Codable, Equatable {
 
 struct Entry: Codable, Identifiable, Equatable {
   var id = UUID()
-  var weight = 0.0  // kilograms
+  var weight = 0.0
   var reps = 8
   var done = false
-  // Older journals used reps for both the prescription and the result.
   var target: RepTarget?
   var goal: RepTarget { target ?? RepTarget(lower: reps, upper: reps) }
   var isValid: Bool { reps > 0 && weight >= 0 && weight.isFinite }
@@ -39,7 +38,6 @@ struct Exercise: Codable, Identifiable {
   var id = UUID()
   var name: String
   var sets = (0..<3).map { _ in Entry() }
-  // Keep the original lift index across routine-local display name edits.
   var historyName: String?
   var historyStart: Date?
   var historyKey: String { historyName ?? name }

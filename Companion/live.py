@@ -1,4 +1,3 @@
-"""One encrypted request per TCP connection to a foreground Move session."""
 import base64
 import getpass
 import ipaddress
@@ -28,7 +27,6 @@ def parse_code(code: str) -> tuple[str, int, bytes]:
 
 def pair() -> None:
     code = getpass.getpass("Paste the code from Move (hidden): ").strip()
-    # Check the new session before replacing an existing pairing.
     exchange(code, {"method": "list_routines"})
     PAIRING.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=PAIRING.parent) as folder:

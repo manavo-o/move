@@ -1,4 +1,3 @@
-// macOS loopback fixture using the same listener and database as the iPhone.
 import Foundation
 
 let store = Store(url: URL(fileURLWithPath: CommandLine.arguments[1]))

@@ -19,7 +19,6 @@ struct WorkoutFeedback: ViewModifier {
           do { try await Task.sleep(for: .seconds(delay)) } catch { return }
         }
         guard !Task.isCancelled, TimerControl.end == target else { return }
-        // Don't replay an expired cue when the app returns from suspension.
         if delay > 0, phase == .active, target.timeIntervalSinceNow > -1 {
           restCompletions += 1
         }

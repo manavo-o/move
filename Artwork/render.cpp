@@ -1,4 +1,3 @@
-// Orthographic studio render of a machined dumbbell. Offline asset generator only.
 #include <cmath>
 #include <algorithm>
 #include <cstdio>
