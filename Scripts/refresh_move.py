@@ -8,6 +8,7 @@ import re
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 ROOT = Path.home() / "Library/Application Support/MoveSigning"
 CACHE = Path.home() / "Library/Developer/Xcode/UserData/Provisioning Profiles"
@@ -109,9 +110,16 @@ def verify(device, team, target):
 
 
 def phone(device, *args):
-    data = run("xcrun", "devicectl", "device", *args, "--device", device,
-               "--timeout", "60", "--json-output", "-", timeout=90)
-    return json.loads(data)["result"]
+    command = ["xcrun", "devicectl", "device", *args, "--device", device,
+               "--timeout", "60", "--json-output", "-"]
+    for attempt in range(3):
+        try:
+            return json.loads(run(*command, timeout=90))["result"]
+        except (sp.CalledProcessError, sp.TimeoutExpired) as error:
+            if attempt == 2:
+                raise
+            print("Device check failed; retrying:", error, flush=True)
+            time.sleep(5 * (attempt + 1))
 
 
 def installed(device):

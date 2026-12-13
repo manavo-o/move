@@ -2,11 +2,13 @@ import json
 from datetime import datetime, timedelta
 from pathlib import Path
 import plistlib
+import subprocess as sp
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from Scripts import refresh_move as job
+from Scripts.refresh_move import phone as call_phone
 
 
 class RenewalTests(unittest.TestCase):
@@ -88,3 +90,12 @@ class RenewalTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             job.refresh("phone", "team", "repo")
         job.phone.assert_not_called()
+
+    @patch.object(job.time, "sleep")
+    @patch.object(job, "run", side_effect=[
+        sp.CalledProcessError(1, "devicectl"), b'{"result":{"ok":true}}'
+    ])
+    def test_wireless_command_retries(self, command, pause):
+        self.assertEqual(call_phone("phone", "info", "apps"), {"ok": True})
+        self.assertEqual(command.call_count, 2)
+        pause.assert_called_once_with(5)
