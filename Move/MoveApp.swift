@@ -99,12 +99,12 @@ struct Today: View {
   @Environment(\.dynamicTypeSize) private var typeSize
   @State private var settings = false
   @State private var deleting: Workout?
-  @State private var openRoutine: UUID?
+  @State private var workouts = [SessionRow]()
+  @State private var editingSchedule = false
   @State private var draft: Workout?
   @State private var importing = false
   var journal: Journal { store.journal }
-  var featured: Workout {
-    if let active = journal.active { return active }
+  var fallback: Workout {
     let routines = journal.routines
     return routines.first { $0.name != store.latest?.name } ?? routines.first
       ?? .routine("Workout", [])
@@ -115,28 +115,39 @@ struct Today: View {
       List {
         Section {
           TimelineView(.periodic(from: .now, by: 60)) { time in
-            Week(date: time.date, journal: journal)
+            Week(date: time.date, journal: journal, workouts: $workouts)
           }
+          .contextMenu { scheduleAction }
           .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }
         Section {
-          feature.listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+          TimelineView(.periodic(from: .now, by: 60)) { time in
+            let next = journal.scheduledWorkout(from: time.date, sessions: workouts)
+            feature(journal.active ?? next?.workout ?? fallback, scheduled: next?.date)
+          }
+          .contextMenu { scheduleAction }
+          .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }
         Section {
           ForEach(journal.routines) { routine in
-            SwipeDeleteRow(
-              id: routine.id, open: $openRoutine, iconSpace: 46,
-              activate: { draft = routine }, requestDelete: { deleting = routine }
-            ) { progress in
+            Button { draft = routine } label: {
               HStack(spacing: 14) {
                 Image(systemName: symbol(for: routine)).font(.title2).frame(width: 32)
-                  .foregroundStyle(Color.ember).opacity(1 - progress)
+                  .foregroundStyle(Color.ember).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                   Text(routine.name).font(.headline).foregroundStyle(.primary)
                   Text(summary(routine)).font(.subheadline).foregroundStyle(.secondary)
                 }
-              }
+                Spacer()
+                Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.tertiary)
+                  .accessibilityHidden(true)
+              }.padding(.vertical, 4).contentShape(Rectangle())
             }
+            .buttonStyle(RoutineButtonStyle())
+            .swipeActions(allowsFullSwipe: false) {
+              Button("Delete", systemImage: "trash") { deleting = routine }.tint(.red)
+            }
+            .contextMenu { scheduleAction }
           }
           Button("New Routine", systemImage: "plus") { draft = .routine("", []) }
         } header: {
@@ -155,12 +166,17 @@ struct Today: View {
       }
       .listSectionSpacing(18)
       .contentMargins(.top, 6, for: .scrollContent)
-      .onDisappear { openRoutine = nil }
+      .sheet(isPresented: $editingSchedule) {
+        ScheduleEditor(schedule: journal.schedule ?? [:], routines: journal.routines) {
+          store.journal.schedule = $0.isEmpty ? nil : $0
+        }
+      }
       .navigationTitle("Today")
       .toolbarTitleDisplayMode(.inlineLarge)
       .navigationSubtitle(Date.now.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
       .toolbar {
         ToolbarItemGroup(placement: .topBarTrailing) {
+          Button("Weekly Schedule", systemImage: "calendar") { editingSchedule = true }
           Button("Settings", systemImage: "gearshape") { settings = true }
           Button("Empty Workout", systemImage: "plus") { store.start(.routine("Workout", [])) }
             .disabled(journal.active != nil)
@@ -172,7 +188,7 @@ struct Today: View {
         presenting: deleting
       ) { routine in
         Button("Delete", role: .destructive) {
-          store.journal.routines.removeAll { $0.id == routine.id }
+          store.journal.removeRoutine(routine.id)
         }
         Button("Cancel", role: .cancel) {}
       } message: { routine in
@@ -193,9 +209,23 @@ struct Today: View {
     }
   }
 
-  var feature: some View {
+  private var scheduleAction: some View {
+    Button("Edit Schedule", systemImage: "calendar") { editingSchedule = true }
+  }
+
+  func feature(_ featured: Workout, scheduled: Date?) -> some View {
     VStack(alignment: .leading, spacing: 6) {
-      Text(journal.active == nil ? "Up Next" : "In Progress").font(.subheadline.bold())
+      Group {
+        if journal.active != nil {
+          Text("In Progress")
+        } else if let scheduled {
+          let format = Calendar.current.isDateInToday(scheduled)
+            ? Date.FormatStyle.dateTime.weekday(.wide) : .dateTime.weekday(.abbreviated).month(.abbreviated).day()
+          Text("Up Next · \(scheduled.formatted(format))")
+        } else {
+          Text("Up Next")
+        }
+      }.font(.subheadline.bold())
         .foregroundStyle(Color(red: 1, green: 0.47, blue: 0.23))
       Text(featured.name).font(.title.bold()).lineLimit(2).minimumScaleFactor(0.75)
       Text(summary(featured)).font(.subheadline).foregroundStyle(.white.opacity(0.74))
@@ -231,6 +261,84 @@ struct Today: View {
   }
 }
 
+private struct RoutineButtonStyle: PrimitiveButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .gesture(RoutineTap(activate: configuration.trigger))
+      .accessibilityRepresentation {
+        Button(action: configuration.trigger) { configuration.label }.buttonStyle(.plain)
+      }
+  }
+}
+
+private struct RoutineTap: UIGestureRecognizerRepresentable {
+  let activate: () -> Void
+
+  final class Tap: UITapGestureRecognizer {
+    private var start = CGPoint.zero
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+      start = touches.first?.location(in: nil) ?? .zero
+      super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+      if let point = touches.first?.location(in: nil),
+        hypot(point.x - start.x, point.y - start.y) > 10
+      {
+        state = .failed
+      } else {
+        super.touchesMoved(touches, with: event)
+      }
+    }
+  }
+
+  func makeUIGestureRecognizer(context: Context) -> Tap { Tap() }
+
+  func handleUIGestureRecognizerAction(_ recognizer: Tap, context: Context) {
+    if recognizer.state == .ended { activate() }
+  }
+}
+
+private struct ScheduleEditor: View {
+  @Environment(\.dismiss) private var dismiss
+  @State var schedule: [Int: UUID]
+  let routines: [Workout]
+  let save: ([Int: UUID]) -> Void
+
+  var body: some View {
+    let calendar = Calendar.current
+    NavigationStack {
+      Form {
+        Section {
+          ForEach(0..<7) { offset in
+            let day = (calendar.firstWeekday - 1 + offset) % 7 + 1
+            Picker(calendar.standaloneWeekdaySymbols[day - 1], selection: $schedule[day]) {
+              Text("Rest").tag(UUID?.none)
+              ForEach(routines) { routine in
+                Text(routine.name).tag(Optional(routine.id))
+              }
+            }
+          }
+        } footer: {
+          Text("Your schedule repeats each week. Leave every day on Rest to use automatic suggestions.")
+        }
+      }
+      .navigationTitle("Weekly Schedule")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save") {
+            save(schedule)
+            dismiss()
+          }
+        }
+      }
+    }
+  }
+}
+
 func summary(_ workout: Workout) -> String {
   let n = workout.exercises.count
   let sets = workout.exercises.reduce(0) { $0 + $1.sets.count }
@@ -243,7 +351,7 @@ struct Week: View {
   let date: Date
   let journal: Journal
   @Environment(Store.self) var store
-  @State private var workouts = [Date]()
+  @Binding var workouts: [SessionRow]
   var body: some View {
     let calendar = Calendar.current
     let start = calendar.dateInterval(of: .weekOfYear, for: date)?.start ?? date
@@ -263,7 +371,12 @@ struct Week: View {
         ForEach(0..<7) { i in
           let day = calendar.date(byAdding: .day, value: i, to: start) ?? date
           let today = calendar.isDate(day, inSameDayAs: date)
-          let logged = workouts.contains { calendar.isDate($0, inSameDayAs: day) }
+          let logged = workouts.contains { calendar.isDate($0.end, inSameDayAs: day) }
+          let planned = journal.schedule?[calendar.component(.weekday, from: day)]
+          let routine = journal.routines.first { $0.id == planned }
+          let pending = routine.map { plan in
+            !workouts.contains { $0.name == plan.name && calendar.isDate($0.end, inSameDayAs: day) }
+          } ?? false
           VStack(spacing: 7) {
             Text(day, format: .dateTime.weekday(.narrow)).font(.caption.weight(.medium))
               .foregroundStyle(.secondary)
@@ -275,17 +388,23 @@ struct Week: View {
               .overlay(
                 Circle().stroke(today ? Color.ember : .secondary.opacity(0.16), lineWidth: 2.5))
           }.frame(maxWidth: .infinity)
+            .overlay(alignment: .bottom) {
+              if pending {
+                Circle().fill(Color.ember).frame(width: 5, height: 5).offset(y: 8)
+              }
+            }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(
-              day.formatted(date: .complete, time: .omitted) + (logged ? ", workout completed" : "")
+              day.formatted(date: .complete, time: .omitted) + (routine.map { ", " + $0.name } ?? "")
+                + (logged ? ", workout completed" : "")
             )
         }
       }
-    }.padding(.top, 10).padding(.bottom, 5).padding(.horizontal, 6)
+    }.padding(.top, 10).padding(.bottom, 10).padding(.horizontal, 6)
       .task(id: "\(store.revision)-\(start)") {
         if let week = calendar.dateInterval(of: .weekOfYear, for: date) {
-          let dates = try? await store.perform { try $0.dates(in: week) }
-          if !Task.isCancelled { workouts = dates ?? [] }
+          let sessions = try? await store.perform { try $0.sessions(in: week) }
+          if !Task.isCancelled { workouts = sessions ?? [] }
         }
       }
   }

@@ -13,6 +13,7 @@ struct WorkoutEditor: View {
   var live: Bool
   @State private var lastWorkout: Workout?
   @State private var priorSets = [String: PreviousSets]()
+  @State private var removing: Exercise?
   @State private var swapping: Exercise?
   @State private var editingName: Exercise?
   @State private var editingTarget: Entry?
@@ -57,14 +58,28 @@ struct WorkoutEditor: View {
         ForEach(workout.exercises.enumerated(), id: \.element.id) { index, exercise in
           ExerciseSection(
             snapshot: exercise, index: index, exercise: $workout.exercises[index], live: live, editing: $editing,
-            previous: priorSets[exercise.historyKey]?.entries(for: exercise) ?? [],
+            previous: priorSets[exercise.historyKey]?.sets ?? [],
             editingTarget: $editingTarget,
+            completedSet: {
+              let seconds = workout.hasPendingSets ? store.journal.rest : 0
+              Task { await TimerControl.start(seconds, name: exercise.name) }
+            },
+            revert: {
+              editing = false
+              guard let name = exercise.priorNames?.last?.name else { return }
+              if live {
+                workout.swapRemaining(exercise.id, to: name)
+              } else if let i = workout.exercises.firstIndex(where: { $0.id == exercise.id }) {
+                _ = workout.exercises[i].restoreName(name)
+              }
+            },
             editName: {
               editing = false
               if live { swapping = exercise } else { editingName = exercise }
             }
           ) {
-            workout.exercises.removeAll { $0.id == exercise.id }
+            editing = false
+            removing = exercise
           }
         }.onMove { workout.exercises.move(fromOffsets: $0, toOffset: $1) }
         Button("Add Exercise", systemImage: "plus") { picking = true }
@@ -90,17 +105,29 @@ struct WorkoutEditor: View {
           priorSets = result.1
         }
       }
+      .alert(
+        "Remove exercise?",
+        isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+        presenting: removing
+      ) { item in
+        Button("Remove", role: .destructive) {
+          workout.exercises.removeAll { $0.id == item.id }
+        }
+        Button("Cancel", role: .cancel) {}
+      } message: { item in
+        Text("Remove \(item.name) and all its sets from this \(live ? "workout" : "routine")?")
+      }
       .sheet(item: $swapping) { original in
         SwapPicker(original: original) { name in
-          workout.swapRemaining(original.id, to: name)
+          workout.swapRemaining(original.id, to: name, matchingHistory: store.matchingHistory(for: name))
         }
       }
       .sheet(item: $editingName) { original in
-        ExerciseNameEditor(original: original.name) { name, keep in
+        ExerciseNameEditor(exercise: original) { name, keep, match in
           guard let index = workout.exercises.firstIndex(where: { $0.id == original.id }) else {
             return
           }
-          workout.exercises[index].editName(name, keepingHistory: keep)
+          workout.exercises[index].editName(name, keepingHistory: keep, matchingHistory: match)
         }
       }
       .sheet(item: $editingTarget) { item in
@@ -157,7 +184,8 @@ struct WorkoutEditor: View {
       .safeAreaInset(edge: .bottom) { if live && !editing { RestBar() } }
       .sheet(isPresented: $picking) {
         ExercisePicker { name in
-          var lift = Exercise(name: name)
+          let match = store.matchingHistory(for: name)
+          var lift = Exercise(name: name, historyName: match == name ? nil : match)
           if !lift.timed {
             for i in lift.sets.indices { lift.sets[i].target = RepTarget(lower: 8, upper: 12) }
           }
@@ -214,6 +242,8 @@ struct ExerciseSection: View, Equatable {
   var editing: FocusState<Bool>.Binding
   let previous: [Entry]
   @Binding var editingTarget: Entry?
+  let completedSet: () -> Void
+  let revert: () -> Void
   let editName: () -> Void
   let remove: () -> Void
   @AppStorage("haptics") private var haptics = true
@@ -319,10 +349,7 @@ struct ExerciseSection: View, Equatable {
             Button {
               editing.wrappedValue = false
               entry.wrappedValue.toggleCompletion()
-              if entry.wrappedValue.done {
-                let name = snapshot.name
-                Task { await TimerControl.start(store.journal.rest, name: name) }
-              }
+              if entry.wrappedValue.done { completedSet() }
             } label: {
               HStack {
                 Image(systemName: item.done ? "checkmark.circle.fill" : "circle")
@@ -378,8 +405,16 @@ struct ExerciseSection: View, Equatable {
           } else {
             Button("Edit Name", systemImage: "pencil", action: editName)
           }
+          if let prior = snapshot.priorNames?.last {
+            Button("Revert Exercise", systemImage: "arrow.uturn.backward", action: revert)
+              .accessibilityHint("Return to \(prior.name)")
+              .disabled(live && snapshot.sets.allSatisfy(\.done))
+          }
           if let first = snapshot.sets.first {
-            Button("Edit Targets", systemImage: "target") { editingTarget = first }
+            Button("Edit Targets", systemImage: "target") {
+              editing.wrappedValue = false
+              editingTarget = first
+            }
           }
           Button("Remove Exercise", systemImage: "trash", role: .destructive, action: remove)
         } label: {
@@ -547,16 +582,21 @@ enum ExerciseNameSuggestion {
 }
 
 private struct ExerciseNameEditor: View {
+  @Environment(Store.self) private var store
   @Environment(\.dismiss) private var dismiss
   @FocusState private var focused: Bool
   let original: String
-  let apply: (String, Bool) -> Void
+  let originalKey: String
+  let priorNames: Set<String>
+  let apply: (String, Bool, String?) -> Void
   @State private var name: String
   @State private var manual: Bool?
   @State private var result: (name: String, keep: Bool)?
 
-  init(original: String, apply: @escaping (String, Bool) -> Void) {
-    self.original = original
+  init(exercise: Exercise, apply: @escaping (String, Bool, String?) -> Void) {
+    original = exercise.name
+    originalKey = exercise.historyKey
+    priorNames = Set(exercise.priorNames?.map(\.name) ?? [])
     self.apply = apply
     _name = State(initialValue: original)
   }
@@ -566,8 +606,10 @@ private struct ExerciseNameEditor: View {
     let valid =
       !trimmed.isEmpty && trimmed != original && trimmed.count <= 200
       && trimmed.rangeOfCharacter(from: .controlCharacters) == nil
-    let suggestion = result?.name == trimmed ? result?.keep : nil
-    let choice = manual ?? suggestion
+    let match = valid ? store.matchingHistory(for: trimmed) : nil
+    let suggestion = match.map { $0 == originalKey } ?? (result?.name == trimmed ? result?.keep : nil)
+    let restoring = priorNames.contains(trimmed)
+    let choice = restoring ? true : manual ?? suggestion
     NavigationStack {
       Form {
         Section {
@@ -580,38 +622,44 @@ private struct ExerciseNameEditor: View {
           if trimmed.count > 200 { Text("Use 200 characters or fewer.") }
         }
         Section {
-          ForEach([true, false], id: \.self) { keep in
-            Button {
-              manual = keep
-            } label: {
-              HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                  Text(keep ? "Same exercise" : "New exercise").foregroundStyle(.primary)
-                  Text(
-                    keep
-                      ? "Keep previous sets and the same progress chart."
-                      : "Keep the targets and start with no previous sets."
-                  )
-                  .font(.subheadline).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if choice == keep {
-                  Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
-                }
-              }.frame(minHeight: 44).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-              .accessibilityLabel(keep ? "Same exercise" : "New exercise")
-              .accessibilityHint(
-                keep
-                  ? "Keep previous sets and progress."
-                  : "Keep targets and start without previous sets."
-              )
-              .accessibilityAddTraits(choice == keep ? .isSelected : [])
+          if restoring {
+            Label("Restore previous sets and progress for \(trimmed).", systemImage: "arrow.uturn.backward")
+          } else {
+            ForEach([true, false], id: \.self) { keep in
+              Button {
+                manual = keep
+              } label: {
+                HStack {
+                  VStack(alignment: .leading, spacing: 4) {
+                    Text(keep ? "Same exercise" : "New exercise").foregroundStyle(.primary)
+                    Text(
+                      keep
+                        ? "Keep previous sets and the same progress chart."
+                        : "Keep the targets and show the last sets logged for this exercise."
+                    )
+                    .font(.subheadline).foregroundStyle(.secondary)
+                  }
+                  Spacer()
+                  if choice == keep {
+                    Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                  }
+                }.frame(minHeight: 44).contentShape(Rectangle())
+              }.buttonStyle(.plain)
+                .accessibilityLabel(keep ? "Same exercise" : "New exercise")
+                .accessibilityHint(
+                  keep
+                    ? "Keep previous sets and progress."
+                    : "Use the selected exercise’s history."
+                )
+                .accessibilityAddTraits(choice == keep ? .isSelected : [])
+            }
           }
         } header: {
           Text("History")
         } footer: {
-          if manual == nil, let suggestion {
+          if !restoring, let match, choice == false {
+            Text("Previous sets will come from your last workout with \(match).")
+          } else if !restoring, manual == nil, let suggestion {
             Text(suggestion ? "Suggested “Same exercise”." : "Suggested “New exercise”.")
           } else {
             Text("This change applies only to this routine. Past workouts stay unchanged.")
@@ -624,14 +672,14 @@ private struct ExerciseNameEditor: View {
         ToolbarItem(placement: .confirmationAction) {
           Button("Apply") {
             guard let choice else { return }
-            apply(trimmed, choice)
+            apply(trimmed, choice, match)
             dismiss()
           }.disabled(!valid || choice == nil)
         }
       }
       .onAppear { focused = true }
       .task(id: manual == nil ? trimmed : "") {
-        guard valid, manual == nil else { return }
+        guard valid, !restoring, match == nil, manual == nil else { return }
         guard let keep = await ExerciseNameSuggestion.suggest(from: original, to: trimmed),
           !Task.isCancelled, manual == nil
         else { return }

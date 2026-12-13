@@ -41,18 +41,44 @@ struct Exercise: Codable, Identifiable, Equatable {
   var sets = (0..<3).map { _ in Entry() }
   var historyName: String?
   var historyStart: Date?
+  struct Identity: Codable, Equatable {
+    let id: UUID
+    let name: String
+    let historyName: String?
+    let historyStart: Date?
+  }
+
+  var priorNames: [Identity]?
+  var identity: Identity {
+    Identity(id: id, name: name, historyName: historyName, historyStart: historyStart)
+  }
+
+  mutating func restoreName(_ name: String) -> Bool {
+    guard let names = priorNames, let index = names.lastIndex(where: { $0.name == name })
+    else { return false }
+    let original = names[index]
+    self.name = original.name
+    id = original.id
+    historyName = original.historyName
+    historyStart = original.historyStart
+    priorNames = index == 0 ? nil : Array(names.prefix(index))
+    return true
+  }
+
   var historyKey: String { historyName ?? name }
   var timed: Bool { historyKey.localizedCaseInsensitiveContains("plank") }
 
-  mutating func editName(_ newName: String, keepingHistory: Bool, now: Date = .now) {
+  mutating func editName(_ newName: String, keepingHistory: Bool, matchingHistory: String? = nil) {
     let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, trimmed != name else { return }
+    if restoreName(trimmed) { return }
+    priorNames = (priorNames ?? []) + [identity]
     if keepingHistory {
       historyName = historyKey == trimmed ? nil : historyKey
     } else {
       id = UUID()
-      historyName = nil
-      historyStart = now
+      historyName = matchingHistory == trimmed ? nil : matchingHistory
+      historyStart = nil
     }
     name = trimmed
   }
@@ -67,6 +93,9 @@ struct Workout: Codable, Identifiable {
   var started = Date.now
   var ended: Date?
   var completed: [Entry] { exercises.flatMap(\.completed) }
+  var hasPendingSets: Bool {
+    exercises.contains { exercise in exercise.sets.contains { !$0.done } }
+  }
   var completedCount: Int {
     exercises.reduce(0) { $0 + $1.sets.count(where: \.done) }
   }
@@ -82,6 +111,7 @@ struct Workout: Codable, Identifiable {
     copy.started = date
     copy.ended = nil
     for i in exercises.indices {
+      copy.exercises[i].priorNames = nil
       copy.exercises[i].sets = exercises[i].sets.map { $0.unlogged() }
     }
     return copy
@@ -111,6 +141,33 @@ struct Journal: Codable {
     ]
   }
 
+  var schedule: [Int: UUID]?
+
+  mutating func removeRoutine(_ id: UUID) {
+    routines.removeAll { $0.id == id }
+    schedule = schedule?.filter { $0.value != id }
+    if schedule?.isEmpty == true { schedule = nil }
+  }
+
+  func scheduledWorkout(from date: Date, sessions: [SessionRow], calendar: Calendar = .current)
+    -> (workout: Workout, date: Date)?
+  {
+    guard let schedule, !schedule.isEmpty else { return nil }
+    for offset in 0...7 {
+      guard let day = calendar.date(byAdding: .day, value: offset, to: date),
+        let id = schedule[calendar.component(.weekday, from: day)],
+        let routine = routines.first(where: { $0.id == id })
+      else { continue }
+      if offset == 0, sessions.contains(where: {
+        $0.name == routine.name && calendar.isDate($0.end, inSameDayAs: day)
+      }) {
+        continue
+      }
+      return (routine, day)
+    }
+    return nil
+  }
+
   var active: Workout?
   var healthQueue: [UUID]?
   var goal = 3
@@ -125,6 +182,7 @@ struct Journal: Codable {
     else { return nil }
     workout.ended = date
     for i in workout.exercises.indices {
+      workout.exercises[i].priorNames = nil
       workout.exercises[i].sets.removeAll { !$0.done }
     }
     workout.exercises.removeAll { $0.sets.isEmpty }
@@ -204,6 +262,24 @@ private final class JournalQueue {
   private(set) var latest: SessionRow?
   private(set) var totals = [String: Int]()
   private(set) var revision = 0
+
+  func matchingHistory(for name: String) -> String? {
+    if totals[name] != nil { return name }
+    let normalized = ExerciseSearch.normalize(name)
+    guard !normalized.isEmpty else { return nil }
+    let aliases = Set(journal.routines.flatMap(\.exercises).compactMap { lift in
+      lift.name == name && totals[lift.historyKey] != nil ? lift.historyKey : nil
+    })
+    if aliases.count == 1 { return aliases.first }
+    let canonical = ExerciseSearch.canonical(name)
+    if let canonical, totals[canonical] != nil { return canonical }
+    let matches = totals.keys.filter {
+      ExerciseSearch.normalize($0) == normalized
+        || (canonical != nil && ExerciseSearch.canonical($0) == canonical)
+    }
+    return matches.count == 1 ? matches.first : nil
+  }
+
   private(set) var finishes = 0
   @ObservationIgnored private let writer = JournalQueue()
   private(set) var committing = false
@@ -337,11 +413,6 @@ struct PreviousSets {
 
   init(session: Workout, key: String) {
     date = session.ended ?? session.started
-    sets = session.exercises.filter { $0.historyKey == key }.flatMap(\.sets)
-  }
-
-  func entries(for exercise: Exercise) -> [Entry] {
-    if let start = exercise.historyStart, date < start { return [] }
-    return sets
+    sets = session.exercises.filter { $0.historyKey == key }.flatMap(\.completed)
   }
 }

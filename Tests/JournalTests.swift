@@ -1,3 +1,4 @@
+import AudioToolbox
 import Observation
 import FoundationModels
 import XCTest
@@ -54,7 +55,7 @@ final class JournalTests: XCTestCase {
       session.ended = end
       try db.insert(session)
     }
-    XCTAssertEqual(try db.dates(in: week).count, 1)
+    XCTAssertEqual(try db.sessions(in: week).count, 1)
   }
 }
 
@@ -547,7 +548,7 @@ extension JournalTests {
     XCTAssertTrue(exercise.timed)
     XCTAssertEqual(exercise.id, id)
     XCTAssertEqual(exercise.historyKey, "Plank")
-    XCTAssertEqual(PreviousSets(session: old, key: exercise.historyKey).entries(for: exercise), [set])
+    XCTAssertEqual(PreviousSets(session: old, key: exercise.historyKey).sets, [set])
     let recent = Workout(name: "B", exercises: [exercise], started: date, ended: date.addingTimeInterval(1))
     try db.insert(recent)
     XCTAssertEqual(try db.workout(lift: "Plank")?.id, recent.id)
@@ -558,16 +559,17 @@ extension JournalTests {
     _ = try restored.mergePreview(db.url) { _, _ in false }
     XCTAssertEqual(try restored.page(matching: "Hold").first?.id, recent.id.uuidString)
     XCTAssertEqual(try restored.totals(), ["Plank": 2])
-    exercise.editName("Squat", keepingHistory: false, now: date.addingTimeInterval(2))
+    exercise.editName("Squat", keepingHistory: false)
     XCTAssertNotEqual(exercise.id, id)
     XCTAssertFalse(exercise.timed)
     XCTAssertEqual(exercise.historyKey, "Squat")
     XCTAssertEqual(exercise.sets, [set])
     var other = Workout(name: "C", exercises: [exercise], started: date, ended: date)
-    XCTAssertTrue(PreviousSets(session: other, key: "Squat").entries(for: exercise).isEmpty)
+    XCTAssertNil(exercise.historyStart)
+    XCTAssertEqual(PreviousSets(session: other, key: "Squat").sets, [set])
     other.ended = date.addingTimeInterval(3)
     exercise.editName("Back Squat", keepingHistory: true)
-    XCTAssertEqual(PreviousSets(session: other, key: "Squat").entries(for: exercise), [set])
+    XCTAssertEqual(PreviousSets(session: other, key: "Squat").sets, [set])
     let fresh = other.fresh().exercises[0]
     XCTAssertEqual(fresh.historyStart, exercise.historyStart)
     XCTAssertEqual(fresh.sets.first?.goal, set.goal)
@@ -756,5 +758,108 @@ extension JournalTests {
     let line = " ,\"💪, café\",\"a\"\"b\",\u{a0}row\u{a0},"
     XCTAssertEqual(try WorkoutCSV.fields(line, delimiter: ","), ["", "💪, café", "a\"b", "row", ""])
     XCTAssertThrowsError(try WorkoutCSV.fields("first,\"open", delimiter: ","))
+  }
+}
+
+extension JournalTests {
+  func testSwitchBackRestoresHistoryAfterReload() throws {
+    let db = try temporaryDatabase()
+    let set = Entry(weight: 45, reps: 8, done: true)
+    var lift = Exercise(name: "Bench Press", sets: [set])
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    try db.insert(Workout(name: "Upper", exercises: [lift], started: date, ended: date))
+    lift.editName("Flat Bench", keepingHistory: true)
+    let original = lift.identity
+    lift.editName("Push-Up", keepingHistory: false)
+    lift = try JSONDecoder().decode(Exercise.self, from: JSONEncoder().encode(lift))
+    lift.editName("Flat Bench", keepingHistory: false)
+    XCTAssertEqual(lift.identity, original)
+    let previous = try db.previous(routine: "Upper", lifts: [lift.historyKey]).1
+    XCTAssertEqual(previous[lift.historyKey]?.sets, [set])
+    XCTAssertTrue(lift.restoreName("Bench Press"))
+    XCTAssertNil(lift.priorNames)
+  }
+
+  func testLiveRevertPreservesCompletedSetsAndAlias() throws {
+    var session = Workout.routine("Upper", ["Bench Press"])
+    session.exercises[0].editName("Flat Bench", keepingHistory: true)
+    session = session.fresh()
+    let original = session.exercises[0].identity
+    session.exercises[0].sets[0].toggleCompletion()
+    session.swapRemaining(original.id, to: "Push-Up")
+    session.exercises[1].sets[0].toggleCompletion()
+    session.swapRemaining(session.exercises[1].id, to: "Flat Bench")
+    XCTAssertEqual(session.exercises.map(\.name), ["Flat Bench", "Push-Up"])
+    XCTAssertEqual(session.exercises[0].identity, original)
+    XCTAssertEqual(session.exercises[0].sets.map(\.done), [true, false])
+    XCTAssertEqual(session.exercises[1].sets.map(\.done), [true])
+  }
+
+  func testWeeklyScheduleWrapsAndSurvivesRename() throws {
+    var journal = Journal()
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    let calendar = Calendar(identifier: .gregorian)
+    let weekday = calendar.component(.weekday, from: date)
+    XCTAssertNil(journal.scheduledWorkout(from: date, sessions: []))
+    let id = journal.routines[2].id
+    journal.schedule = [weekday: id]
+    journal.routines[2].name = "Legs"
+    journal = try JSONDecoder().decode(Journal.self, from: JSONEncoder().encode(journal))
+    let next = journal.scheduledWorkout(from: date, sessions: [], calendar: calendar)
+    XCTAssertEqual(next?.workout.name, "Legs")
+    XCTAssertEqual(next?.date, date)
+    let latest = SessionRow(id: "1", name: "Legs", end: date, exercises: 1, sets: 1)
+    let following = journal.scheduledWorkout(from: date, sessions: [latest], calendar: calendar)
+    XCTAssertEqual(following?.date, calendar.date(byAdding: .day, value: 7, to: date))
+    journal.removeRoutine(id)
+    XCTAssertNil(journal.schedule)
+    XCTAssertNil(journal.scheduledWorkout(from: date, sessions: [], calendar: calendar))
+  }
+}
+
+extension JournalTests {
+  func testRestChimeLoadsAsSystemSound() throws {
+    let url = try XCTUnwrap(Bundle.main.url(forResource: "RestComplete", withExtension: "wav"))
+    var sound = SystemSoundID()
+    XCTAssertEqual(AudioServicesCreateSystemSoundID(url as CFURL, &sound), noErr)
+    AudioServicesDisposeSystemSoundID(sound)
+  }
+}
+
+extension JournalTests {
+  @MainActor func testExerciseHistoryFollowsSelectionAcrossRoutines() async throws {
+    let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let store = Store(url: folder.appending(path: "journal"))
+    let db = try XCTUnwrap(store.database)
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    let first = Entry(weight: 30, reps: 8, done: true)
+    let latest = Entry(weight: 50, reps: 6, done: true)
+    let key = "Romanian Deadlift"
+    for (index, set) in [first, latest].enumerated() {
+      try db.insert(Workout(
+        name: "Day \(index)", exercises: [Exercise(name: key, sets: [set])],
+        ended: date.addingTimeInterval(Double(index))))
+    }
+    await store.refresh()
+    var routine = Workout.routine("Other", [key])
+    routine.exercises[0].editName("My Hinge", keepingHistory: true)
+    store.journal.routines.append(routine)
+    XCTAssertEqual(store.matchingHistory(for: "My Hinge"), key)
+    XCTAssertEqual(store.matchingHistory(for: "RDL"), key)
+    XCTAssertEqual(store.matchingHistory(for: "romanian deadlift"), key)
+    XCTAssertNil(store.matchingHistory(for: "Dumbbell RDL"))
+    var lift = Exercise(name: "Squat", historyStart: .now)
+    lift.editName("RDL", keepingHistory: false, matchingHistory: store.matchingHistory(for: "RDL"))
+    XCTAssertEqual(lift.historyKey, key)
+    XCTAssertNil(lift.historyStart)
+    var session = Workout.routine("Other", ["Squat"]).fresh()
+    session.swapRemaining(
+      session.exercises[0].id, to: "My Hinge", matchingHistory: store.matchingHistory(for: "My Hinge"))
+    XCTAssertEqual(session.exercises[0].historyKey, key)
+    let previous = try db.previous(routine: session.name, lifts: [lift.historyKey]).1
+    XCTAssertEqual(previous[key]?.sets, [latest])
+    XCTAssertEqual(session.exercises[0].sets.first?.weight, 0)
+    XCTAssertEqual(session.completedCount, 0)
   }
 }

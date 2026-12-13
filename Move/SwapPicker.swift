@@ -2,16 +2,26 @@ import FoundationModels
 import SwiftUI
 
 extension Workout {
-  mutating func swapRemaining(_ id: UUID, to name: String) {
+  mutating func swapRemaining(_ id: UUID, to name: String, matchingHistory: String? = nil) {
     guard let index = exercises.firstIndex(where: { $0.id == id }) else { return }
     let old = exercises[index]
     let pending = old.sets.filter { !$0.done }
-    var replacement = Exercise(name: name, sets: [])
+    var replacement = Exercise(
+      name: name, sets: [], historyName: matchingHistory == name ? nil : matchingHistory)
+    replacement.priorNames = (old.priorNames ?? []) + [old.identity]
+    let restored = replacement.restoreName(name)
     guard !pending.isEmpty, replacement.timed == old.timed,
-      name != old.name, name != old.historyKey
+      name != old.name, restored || name != old.historyKey
     else { return }
     replacement.sets = pending.map { $0.unlogged() }
-    if old.completed.isEmpty {
+    if let existing = exercises.firstIndex(where: { $0.id == replacement.id }) {
+      exercises[existing].sets.append(contentsOf: replacement.sets)
+      if old.completed.isEmpty {
+        exercises.remove(at: index)
+      } else {
+        exercises[index].sets = old.completed
+      }
+    } else if old.completed.isEmpty {
       exercises[index] = replacement
     } else {
       exercises[index].sets = old.completed

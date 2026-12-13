@@ -266,15 +266,10 @@ final class Database {
     return rows
   }
 
-  func dates(in interval: DateInterval) throws -> [Date] {
-    var dates = [Date]()
-    try query(
-      "SELECT ended FROM session WHERE ended>=? AND ended<?",
-      [String(interval.start.timeIntervalSince1970), String(interval.end.timeIntervalSince1970)]
-    ) {
-      dates.append(Date(timeIntervalSince1970: sqlite3_column_double($0, 0)))
-    }
-    return dates
+  func sessions(in interval: DateInterval) throws -> [SessionRow] {
+    try sessionRows(
+      "WHERE ended>=? AND ended<?",
+      [String(interval.start.timeIntervalSince1970), String(interval.end.timeIntervalSince1970)])
   }
 
   func workout(id: String? = nil, routine: String? = nil, lift: String? = nil) throws -> Workout? {
