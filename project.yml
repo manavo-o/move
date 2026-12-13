@@ -7,7 +7,7 @@ settings:
     SWIFT_VERSION: "5.0"
     OTHER_SWIFT_FLAGS: "$(inherited) -enable-bare-slash-regex"
     TARGETED_DEVICE_FAMILY: "1"
-    CURRENT_PROJECT_VERSION: 8
+    CURRENT_PROJECT_VERSION: 9
     MARKETING_VERSION: "1.2.0"
     GENERATE_INFOPLIST_FILE: YES
 targets:

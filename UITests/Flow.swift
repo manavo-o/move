@@ -539,6 +539,8 @@ extension Flow {
     let upNext = app.staticTexts["Up Next"].firstMatch
     XCTAssertTrue(upNext.waitForExistence(timeout: 5))
     upNext.press(forDuration: 1.2)
+    XCTAssertTrue(editSchedule.waitForExistence(timeout: 5))
+    editSchedule.tap()
     XCTAssertTrue(app.navigationBars["Weekly Schedule"].waitForExistence(timeout: 5))
     let today = Date.now.formatted(.dateTime.weekday(.wide))
     let todayPicker = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", today))

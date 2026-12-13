@@ -5,7 +5,7 @@ Open Move.xcodeproj in Xcode 27.2 and run the Move scheme on an iPhone with iOS 
 ## Using Move
 
 - Start the featured routine or use + for an empty workout. Tap a routine to customize its sets, add exercises, or start it. Swipe left on a routine or history entry, tap Delete, then confirm.
-- Hold the **Up Next** or **In Progress** card to open **Weekly Schedule** directly. You can also hold **Weekly Goal** or a routine and choose **Edit Schedule**. Pick a routine for each training day, then save. Dots mark scheduled days. Leave every day on Rest to restore automatic suggestions.
+- Hold **Up Next**, **In Progress**, **Weekly Goal**, or a routine and choose **Edit Schedule**. Pick a routine for each training day, then save. Dots mark scheduled days. Leave every day on Rest to restore automatic suggestions.
 - Removing an exercise or deleting its final set asks for confirmation.
 - Search by exercise, word fragment, or alias such as RDL. Tap a suggestion or press Search to accept the first result. Unmatched names can be added as custom exercises.
 - In a routine, tap a set’s target to choose a fixed count or a range. **Apply to All Sets** updates the entire exercise. New strength exercises start at 8–12 reps. Existing counts stay fixed until changed. Plank targets use seconds.

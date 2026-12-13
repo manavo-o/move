@@ -100,8 +100,6 @@ struct Today: View {
   @State private var settings = false
   @State private var deleting: Workout?
   @State private var workouts = [SessionRow]()
-  @AppStorage("haptics") private var haptics = true
-  @State private var scheduleCardHeld = false
   @State private var editingSchedule = false
   @State private var draft: Workout?
   @State private var importing = false
@@ -125,14 +123,11 @@ struct Today: View {
         Section {
           TimelineView(.periodic(from: .now, by: 60)) { time in
             let next = journal.scheduledWorkout(from: time.date, sessions: workouts)
-            feature(journal.active ?? next?.workout ?? fallback, scheduled: next?.date)
+            let featured = journal.active ?? next?.workout ?? fallback
+            ScheduleCard(content: feature(featured, scheduled: next?.date)) {
+              editingSchedule = true
+            }
           }
-          .contentShape(.rect(cornerRadius: 26))
-          .onLongPressGesture {
-            scheduleCardHeld.toggle()
-            editingSchedule = true
-          }
-          .sensoryFeedback(.impact(weight: .medium), trigger: scheduleCardHeld) { _, _ in haptics }
           .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }
         Section {
@@ -265,6 +260,75 @@ struct Today: View {
         ], startPoint: .leading, endPoint: .trailing)
     )
     .clipShape(.rect(cornerRadius: 26))
+  }
+}
+
+private struct ScheduleCard<Content: View>: UIViewRepresentable {
+  let content: Content
+  let edit: () -> Void
+
+  private var configuration: UIHostingConfiguration<Content, EmptyView> {
+    UIHostingConfiguration { content }.margins(.all, 0)
+  }
+
+  func makeCoordinator() -> Coordinator { Coordinator(edit: edit) }
+
+  func makeUIView(context: Context) -> UIView {
+    let view = configuration.makeContentView()
+    view.addInteraction(UIContextMenuInteraction(delegate: context.coordinator))
+    return view
+  }
+
+  func updateUIView(_ view: UIView, context: Context) {
+    (view as? UIContentView)?.configuration = configuration
+    context.coordinator.edit = edit
+  }
+
+  func sizeThatFits(
+    _ proposal: ProposedViewSize, uiView: UIView, context: Context
+  ) -> CGSize? {
+    guard let width = proposal.width else { return nil }
+    return uiView.systemLayoutSizeFitting(
+      CGSize(width: width, height: 0), withHorizontalFittingPriority: .required,
+      verticalFittingPriority: .fittingSizeLevel)
+  }
+
+  final class Coordinator: NSObject, UIContextMenuInteractionDelegate {
+    var edit: () -> Void
+
+    init(edit: @escaping () -> Void) { self.edit = edit }
+
+    func contextMenuInteraction(
+      _ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint
+    ) -> UIContextMenuConfiguration? {
+      UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [edit] _ in
+        let action = UIAction(title: "Edit Schedule", image: UIImage(systemName: "calendar")) { _ in
+          edit()
+        }
+        return UIMenu(children: [action])
+      }
+    }
+
+    private func preview(_ interaction: UIContextMenuInteraction) -> UITargetedPreview? {
+      guard let view = interaction.view else { return nil }
+      let parameters = UIPreviewParameters()
+      parameters.backgroundColor = .clear
+      parameters.visiblePath = UIBezierPath(roundedRect: view.bounds, cornerRadius: 26)
+      guard let snapshot = view.snapshotView(afterScreenUpdates: false) else { return nil }
+      let center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+      let target = UIPreviewTarget(container: view, center: center)
+      return UITargetedPreview(view: snapshot, parameters: parameters, target: target)
+    }
+
+    func contextMenuInteraction(
+      _ interaction: UIContextMenuInteraction, configuration: UIContextMenuConfiguration,
+      highlightPreviewForItemWithIdentifier identifier: NSCopying
+    ) -> UITargetedPreview? { preview(interaction) }
+
+    func contextMenuInteraction(
+      _ interaction: UIContextMenuInteraction, configuration: UIContextMenuConfiguration,
+      dismissalPreviewForItemWithIdentifier identifier: NSCopying
+    ) -> UITargetedPreview? { preview(interaction) }
   }
 }
 
