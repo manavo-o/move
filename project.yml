@@ -7,8 +7,8 @@ settings:
     SWIFT_VERSION: "5.0"
     OTHER_SWIFT_FLAGS: "$(inherited) -enable-bare-slash-regex"
     TARGETED_DEVICE_FAMILY: "1"
-    CURRENT_PROJECT_VERSION: 10
-    MARKETING_VERSION: "1.2.1"
+    CURRENT_PROJECT_VERSION: 11
+    MARKETING_VERSION: "1.3.0"
     GENERATE_INFOPLIST_FILE: YES
 targets:
   Move:
@@ -26,6 +26,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CADisableMinimumFrameDurationOnPhone: true
         NSSupportsLiveActivities: true
+        NSAlarmKitUsageDescription: Move uses alarms to ring when your rest timer ends, even when your iPhone is locked.
         NSHealthUpdateUsageDescription: Save the start and end times of strength workouts you finish in Move to Apple Health.
         NSLocalNetworkUsageDescription: Connect to your desktop companion while you share Move over Wi-Fi.
     dependencies:

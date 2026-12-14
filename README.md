@@ -17,7 +17,7 @@ Open Move.xcodeproj in Xcode 27.2 and run the Move scheme on an iPhone with iOS 
 - Check off completed sets. Minimize a session to resume it later. Finishing saves only checked sets.
 - During a workout, use an exercise’s **••• → Swap Exercise**. Completed sets stay with the original movement. Unchecked sets keep their targets and clear entered weight and results. Use **••• → Revert Exercise** to move unchecked sets back. The saved routine stays unchanged. Search by name or alias to choose a replacement with the same units. The catalog works offline. On supported devices Apple Intelligence can highlight one alternative from the shortlist.
 - In History, open a workout and tap **Edit** to correct its title, weights, reps or seconds, add or remove sets, or add or remove exercises. Save updates Progress and previous results. Cancel discards the draft. Dates and the session ID stay fixed. An older backup with different results for that ID will conflict during import.
-- Completing the last unchecked set ends any running rest timer. A short chime plays when a rest interval expires. Allow notifications for alerts while Move is in the background or the phone is locked. Sound follows your device settings.
+- Completing the last unchecked set ends any running rest timer. Allow alarms so iOS can ring even when your phone is locked. Pause, resume, add 30 seconds or skip from Move or the Live Activity. When the timer rings, choose Stop or Repeat. Without alarm access, a crossed-out bell marks a silent countdown with optional foreground haptics.
 - Tap the gear to change weekly frequency, display units, rest duration, and workout haptics. The goal counts completed workouts in the local calendar week.
 - Import one line per exercise, such as `Bench Press 3x8 @ 100 lb`. The structured parser works offline. Free-form notes use Foundation Models when available. Review all extracted values before saving.
 - History lets you search across workout and exercise names and repeat a workout. Progress shows best set weight or repetitions per session and primary muscle group totals across all logged workouts.
@@ -72,9 +72,9 @@ Move stores its SQLite database in Application Support/journal.json.sqlite. The 
 
 History searches the SQLite session and lift tables in the background and uses 40-row cursor pages. The workout body is decoded on demand. Indexed, per-exercise time series are read on a separate connection with cancellation and a consistent snapshot. A streaming minimum/maximum reduction keeps up to 262 chart samples, including endpoints. Scrubbing selects the nearest displayed point. Narrow the period for finer resolution. Rendering cost is bounded, while reading all time remains linear in the matching sessions. The large-history test inserts 10,000 synthetic workouts into a temporary database and checks pagination, peak retention, order, endpoints, export and deletion.
 
-The app opts into ProMotion refresh rates. iOS schedules the display. Rest uses an absolute deadline, SwiftUI timer text, and one cancellable sleep. Haptics distinguish completing a set, finishing all sets for a lift, reaching the rest deadline in the foreground and saving a workout.
+The app opts into ProMotion refresh rates. iOS schedules the display. AlarmKit manages rest timers and the system alert. SwiftUI renders the countdown. Workout haptics distinguish completing a set, finishing all sets for a lift and saving a workout.
 
-Run Product > Test to exercise persistence, weekly boundaries, import parsing, and the simulator logging flow. Test the on-device model with Apple Intelligence enabled. Check rest controls on a real device with Live Activities enabled. A stale Live Activity can remain visible after the countdown until iOS dismisses it or the app ends it.
+Run Product > Test to exercise persistence, weekly boundaries, import parsing, and the simulator logging flow. Test the on-device model with Apple Intelligence enabled. Check the system alarm sound, Stop and Repeat on a locked iPhone with alarms and Live Activities enabled.
 
 ### Performance checks
 

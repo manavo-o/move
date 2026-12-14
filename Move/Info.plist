@@ -20,6 +20,8 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSAlarmKitUsageDescription</key>
+	<string>Move uses alarms to ring when your rest timer ends, even when your iPhone is locked.</string>
 	<key>NSHealthUpdateUsageDescription</key>
 	<string>Save the start and end times of strength workouts you finish in Move to Apple Health.</string>
 	<key>NSLocalNetworkUsageDescription</key>

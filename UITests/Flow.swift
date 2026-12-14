@@ -175,6 +175,10 @@ extension Flow {
     capture("Live workout")
     complete.tap()
     app.buttons["+30s"].firstMatch.tap()
+    app.buttons["Pause timer"].tap()
+    XCTAssertTrue(app.buttons["Resume timer"].waitForExistence(timeout: 4))
+    app.buttons["Resume timer"].tap()
+    XCTAssertTrue(app.buttons["Pause timer"].waitForExistence(timeout: 4))
     capture("Extended rest")
     app.buttons["Skip"].firstMatch.tap()
     app.buttons["Undo set 1"].firstMatch.tap()
@@ -370,9 +374,13 @@ extension Flow {
     continueAfterFailure = false
     let app = XCUIApplication()
     app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launchArguments += ["-testAlarms", "YES"]
     app.launch()
     app.buttons["Start Workout"].tap()
     app.buttons["Complete set 1"].firstMatch.tap()
+    let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+    let allow = system.alerts.buttons["Allow"].firstMatch
+    if allow.waitForExistence(timeout: 3) { allow.tap() }
     XCTAssertTrue(app.buttons["Skip"].waitForExistence(timeout: 6))
     XCUIDevice.shared.press(.home)
     let home = XCUIApplication(bundleIdentifier: "com.apple.springboard")

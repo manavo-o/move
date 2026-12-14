@@ -1,4 +1,4 @@
-import AudioToolbox
+import AlarmKit
 import Observation
 import FoundationModels
 import XCTest
@@ -840,11 +840,42 @@ extension JournalTests {
 }
 
 extension JournalTests {
-  func testRestChimeLoadsAsSystemSound() throws {
-    let url = try XCTUnwrap(Bundle.main.url(forResource: "RestComplete", withExtension: "wav"))
-    var sound = SystemSoundID()
-    XCTAssertEqual(AudioServicesCreateSystemSoundID(url as CFURL, &sound), noErr)
-    AudioServicesDisposeSystemSoundID(sound)
+  func testRestTimerFollowsSystemPauseResumeAndRepeat() {
+    let now = Date(timeIntervalSince1970: 100)
+    var timer = RestTimer(
+      id: UUID(), name: "Squat", duration: 90, phase: .running(now.addingTimeInterval(90)),
+      usesAlarm: true)
+    let pause = AlarmPresentationState.Mode.paused(
+      .init(totalCountdownDuration: 90, previouslyElapsedDuration: 12))
+    timer.synchronize(with: .paused, mode: pause, at: now)
+    XCTAssertEqual(timer.phase, .paused(78))
+    timer.synchronize(with: .countdown, mode: pause, at: now)
+    XCTAssertEqual(timer.phase, .running(now.addingTimeInterval(78)))
+    timer.synchronize(with: .alerting, mode: nil, at: now)
+    XCTAssertEqual(timer.phase, .ringing)
+    timer.synchronize(with: .countdown, mode: nil, at: now)
+    XCTAssertEqual(timer.phase, .running(now.addingTimeInterval(90)))
+    let deadline = now.addingTimeInterval(85)
+    timer.synchronize(
+      with: .countdown,
+      mode: .countdown(.init(
+        totalCountdownDuration: 90, previouslyElapsedDuration: 0,
+        startDate: now.addingTimeInterval(-5), fireDate: deadline)), at: now)
+    XCTAssertEqual(timer.phase, .running(deadline))
+  }
+
+  func testRestTimerRestoresPausedTimeAndClampsExpiry() throws {
+    let start = Date(timeIntervalSince1970: 100)
+    var timer = RestTimer(
+      id: UUID(), name: "Squat", duration: 90, phase: .running(start.addingTimeInterval(90)),
+      usesAlarm: true)
+    XCTAssertEqual(timer.phase.remaining(at: start.addingTimeInterval(100)), 0)
+    timer.phase = .paused(timer.phase.remaining(at: start.addingTimeInterval(12.5)))
+    let restored = try JSONDecoder().decode(RestTimer.self, from: JSONEncoder().encode(timer))
+    XCTAssertEqual(restored, timer)
+    XCTAssertEqual(restored.phase.remaining(at: start.addingTimeInterval(200)), 77.5)
+    XCTAssertNil(restored.phase.deadline)
+    XCTAssertEqual(RestTimer.Phase.ringing.remaining(at: start), 0)
   }
 }
 

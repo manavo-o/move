@@ -141,7 +141,7 @@ struct WorkoutEditor: View {
             editingTarget: $editingTarget,
             completedSet: {
               let seconds = workout.hasPendingSets ? store.journal.rest : 0
-              Task { await TimerControl.start(seconds, name: exercise.name) }
+              Task { await TimerControl.shared.start(seconds, name: exercise.name) }
             },
             revert: {
               editing = false
@@ -304,7 +304,7 @@ struct WorkoutEditor: View {
       if save { await store.finish() } else { store.journal.active = nil }
       guard store.journal.active == nil else { return }
       dismiss()
-      await TimerControl.stop()
+      TimerControl.shared.stop()
     }
   }
 
@@ -524,35 +524,40 @@ struct ExerciseSection: View, Equatable {
 
 struct RestBar: View {
   @Environment(\.dynamicTypeSize) private var typeSize
-  @AppStorage("restDeadline") private var deadline = 0.0
+  private let control = TimerControl.shared
+
   var body: some View {
-    let now = Date.now
-    let end = Date(timeIntervalSince1970: deadline)
-    if end > now {
-      let layout =
-        typeSize.isAccessibilitySize
-        ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(spacing: 14))
+    if let timer = control.timer, timer.phase != .ringing {
+      let paused = timer.phase.deadline == nil
+      let layout = typeSize.isAccessibilitySize
+        ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(spacing: 10))
       layout {
         HStack {
-          Image(systemName: "timer").foregroundStyle(Color.ember)
-          Text(timerInterval: now...end).monospacedDigit().font(.title3.bold()).fixedSize()
+          Image(systemName: timer.usesAlarm ? "timer" : "bell.slash")
+            .foregroundStyle(Color.ember)
+            .accessibilityLabel(timer.usesAlarm ? "Rest timer" : "Silent rest timer")
+          RestTime(phase: timer.phase).font(.title2.weight(.medium)).fixedSize()
             .accessibilityIdentifier("restCountdown")
         }
-        if !typeSize.isAccessibilitySize { Spacer() }
-        HStack(spacing: 14) {
-          Button {
-            Task { await TimerControl.extend() }
-          } label: {
-            Text("+30s").frame(minWidth: 44, minHeight: 44)
+        if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
+        HStack(spacing: 8) {
+          Button(action: control.togglePause) {
+            Label(paused ? "Resume timer" : "Pause timer", systemImage: paused ? "play.fill" : "pause.fill")
+              .labelStyle(.iconOnly).frame(width: 44, height: 44)
+              .background((paused ? Color.green : Color.ember).opacity(0.16), in: .circle)
+          }.foregroundStyle(paused ? Color.green : Color.ember)
+          if !paused {
+            Button("+30s") { Task { await control.extend() } }
+              .frame(minWidth: 48, minHeight: 44)
           }
-          Button {
-            Task { await TimerControl.stop() }
-          } label: {
-            Text("Skip").frame(minWidth: 44, minHeight: 44)
+          Button(action: control.stop) {
+            Label("Skip", systemImage: "xmark").labelStyle(.iconOnly)
+              .frame(width: 44, height: 44).background(.quaternary, in: .circle)
           }
-        }
-      }.buttonStyle(.borderless).padding(.horizontal, 20).padding(.vertical, 6)
-        .background(.regularMaterial, in: .rect(cornerRadius: 28)).padding(.horizontal)
+        }.buttonStyle(.plain).font(.headline)
+      }
+      .padding(.leading, 18).padding(.trailing, 10).padding(.vertical, 8)
+      .glassEffect(.regular, in: .rect(cornerRadius: 30)).padding(.horizontal)
     }
   }
 }

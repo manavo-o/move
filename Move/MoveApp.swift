@@ -1,3 +1,4 @@
+import AlarmKit
 import SwiftUI
 
 extension Color {
@@ -514,6 +515,7 @@ struct Week: View {
 
 struct SettingsView: View {
   @Environment(\.dynamicTypeSize) private var typeSize
+  @State private var alarmAccess = AlarmManager.shared.authorizationState
   @State private var detent = PresentationDetent.medium
   @AppStorage("haptics") private var haptics = true
   @Environment(Store.self) private var store
@@ -535,6 +537,13 @@ struct SettingsView: View {
             Text("\($0) seconds").tag($0)
           }
         }
+        if store.journal.rest > 0, alarmAccess == .denied,
+          let settings = URL(string: UIApplication.openSettingsURLString)
+        {
+          Link(destination: settings) {
+            Label("Enable Alarms in Settings", systemImage: "bell.slash")
+          }
+        }
         NavigationLink {
           CompanionView().onAppear { detent = .large }
         } label: {
@@ -542,7 +551,11 @@ struct SettingsView: View {
         }
         SummaryExport()
         HealthSettings()
-      }.navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
+      }
+      .task {
+        for await access in AlarmManager.shared.authorizationUpdates { alarmAccess = access }
+      }
+      .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
         .toolbar { Button("Done") { dismiss() } }
     }.presentationDetents(
       typeSize.isAccessibilitySize ? [.large] : [.medium, .large],
