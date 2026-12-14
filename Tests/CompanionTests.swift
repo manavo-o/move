@@ -7,7 +7,7 @@ final class CompanionTests: XCTestCase {
     let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite")) }
     let store = Store(url: url)
-    store.start(store.journal.routines[0])
+    store.start(.routine("Strength", ["Squat"]))
     let active = store.journal.active?.id
     let count = store.journal.routines.count
     let request =

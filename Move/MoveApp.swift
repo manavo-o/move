@@ -14,12 +14,36 @@ extension Color {
   @State private var store: Store?
   private let opening = Task.detached(priority: .userInitiated) { MoveApp.makeStore() }
 
+  #if DEBUG
+    nonisolated private static var testRoutines: [Workout] {
+      [
+        Workout.routine(
+          "Full Body",
+          ["Squat", "Bench Press", "Dumbbell Row", "Shoulder Press", "Romanian Deadlift"]),
+        Workout.routine(
+          "Upper Body",
+          [
+            "Bench Press", "Lat Pulldown", "Shoulder Press", "Dumbbell Row", "Biceps Curl",
+            "Triceps Pushdown",
+          ]),
+        Workout.routine(
+          "Lower Body", ["Squat", "Leg Press", "Romanian Deadlift", "Reverse Lunge", "Glute Bridge"]),
+        Workout.routine("Bodyweight", ["Push-Up", "Squat", "Reverse Lunge", "Glute Bridge"]),
+      ]
+    }
+  #endif
+
   nonisolated private static func makeStore() -> Store {
     #if DEBUG
       if let key = UserDefaults.standard.string(forKey: "testJournal"),
         let id = UUID(uuidString: key)
       {
-        return Store(url: URL.temporaryDirectory.appending(path: id.uuidString))
+        let url = URL.temporaryDirectory.appending(path: id.uuidString)
+        let seed = !UserDefaults.standard.bool(forKey: "emptyJournal")
+          && !FileManager.default.fileExists(atPath: url.appendingPathExtension("sqlite").path)
+        let store = Store(url: url)
+        if seed { store.journal.routines = testRoutines }
+        return store
       }
     #endif
     return Store()
@@ -55,7 +79,7 @@ private struct JournalView: View {
           store.presenting = true
         } label: {
           HStack {
-            Image(systemName: "figure.strengthtraining.traditional").foregroundStyle(Color.ember)
+            Image(systemName: workout.displayIcon).foregroundStyle(Color.ember)
             Text(workout.name).font(.headline).lineLimit(1)
             Spacer()
             Text(workout.started, style: .timer).monospacedDigit().fixedSize()
@@ -94,6 +118,19 @@ private struct JournalView: View {
   }
 }
 
+extension Workout {
+  var displayIcon: String { icon ?? defaultIcon }
+
+  var defaultIcon: String {
+    switch name {
+    case "Lower Body": "figure.step.training"
+    case "Upper Body": "dumbbell.fill"
+    case "Bodyweight": "figure.core.training"
+    default: "figure.strengthtraining.traditional"
+    }
+  }
+}
+
 struct Today: View {
   @Environment(Store.self) private var store
   @Environment(\.dynamicTypeSize) private var typeSize
@@ -104,10 +141,9 @@ struct Today: View {
   @State private var draft: Workout?
   @State private var importing = false
   var journal: Journal { store.journal }
-  var fallback: Workout {
+  var fallback: Workout? {
     let routines = journal.routines
     return routines.first { $0.name != store.latest?.name } ?? routines.first
-      ?? .routine("Workout", [])
   }
 
   var body: some View {
@@ -120,21 +156,25 @@ struct Today: View {
           .contextMenu { scheduleAction }
           .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }
-        Section {
-          TimelineView(.periodic(from: .now, by: 60)) { time in
-            let next = journal.scheduledWorkout(from: time.date, sessions: workouts)
-            let featured = journal.active ?? next?.workout ?? fallback
-            ScheduleCard(content: feature(featured, scheduled: next?.date)) {
-              editingSchedule = true
+        if journal.active != nil || !journal.routines.isEmpty {
+          Section {
+            TimelineView(.periodic(from: .now, by: 60)) { time in
+              let next = journal.scheduledWorkout(from: time.date, sessions: workouts)
+              if let featured = journal.active ?? next?.workout ?? fallback {
+                ScheduleCard(content: feature(featured, scheduled: next?.date)) {
+                  editingSchedule = true
+                }
+              }
             }
+            .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
           }
-          .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }
         Section {
           ForEach(journal.routines) { routine in
             Button { draft = routine } label: {
               HStack(spacing: 14) {
-                Image(systemName: symbol(for: routine)).font(.title2).frame(width: 32)
+                Image(systemName: routine.displayIcon).resizable().scaledToFit()
+                  .frame(width: 32, height: 24)
                   .foregroundStyle(Color.ember).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                   Text(routine.name).font(.headline).foregroundStyle(.primary)
@@ -199,15 +239,6 @@ struct Today: View {
       .sheet(isPresented: $settings) { SettingsView() }
       .sheet(item: $draft, onDismiss: store.presentPendingWorkout) { RoutineSheet(original: $0) }
       .sheet(isPresented: $importing, onDismiss: store.presentPendingWorkout) { ImportView() }
-    }
-  }
-
-  func symbol(for routine: Workout) -> String {
-    switch routine.name {
-    case "Lower Body": "figure.step.training"
-    case "Upper Body": "dumbbell.fill"
-    case "Bodyweight": "figure.core.training"
-    default: "figure.strengthtraining.traditional"
     }
   }
 

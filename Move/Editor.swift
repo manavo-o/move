@@ -1,6 +1,71 @@
 import FoundationModels
 import SwiftUI
 
+private struct IconPicker: View {
+  @Environment(\.dismiss) private var dismiss
+  let title: String
+  @Binding var icon: String?
+  var defaultIcon: String?
+  @Environment(\.dynamicTypeSize) private var typeSize
+
+  private static let choices = [
+    ("Strength", "figure.strengthtraining.traditional"), ("Dumbbell", "dumbbell.fill"),
+    ("Core", "figure.core.training"), ("Steps", "figure.step.training"),
+    ("Running", "figure.run"), ("Cycling", "bicycle"), ("Rowing", "figure.rower"),
+    ("Swimming", "figure.pool.swim"), ("Yoga", "figure.yoga"), ("Stretching", "figure.flexibility"),
+    ("Walking", "figure.walk"), ("Hiking", "figure.hiking"), ("Heart", "heart.fill"),
+    ("Flame", "flame.fill"), ("Bolt", "bolt.fill"), ("Timer", "timer"),
+  ]
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        let columns = Array(
+          repeating: GridItem(.flexible(), spacing: 12), count: typeSize.isAccessibilitySize ? 2 : 4)
+        LazyVGrid(columns: columns, spacing: 12) {
+          ForEach(Self.choices, id: \.1) { name, symbol in
+            let selected = (icon ?? defaultIcon) == symbol
+            Button {
+              icon = symbol
+              dismiss()
+            } label: {
+              Image(systemName: symbol).font(.title2)
+                .frame(maxWidth: .infinity, minHeight: 58)
+                .foregroundStyle(selected ? .white : Color.ember)
+                .background(
+                  selected ? Color.ember : Color(uiColor: .secondarySystemGroupedBackground),
+                  in: .rect(cornerRadius: 16))
+                .overlay(alignment: .topTrailing) {
+                  if selected {
+                    Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
+                      .foregroundStyle(.white).padding(7)
+                  }
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(name)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+          }
+        }
+        Button("Reset Icon", systemImage: "arrow.counterclockwise") {
+          icon = nil
+          dismiss()
+        }.disabled(icon == nil).frame(minHeight: 44).padding(.top, 8)
+      }
+      .contentMargins(20, for: .scrollContent)
+      .background(Color(uiColor: .systemGroupedBackground))
+      .navigationTitle(title)
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel", systemImage: "xmark") { dismiss() }
+        }
+      }
+    }
+    .presentationDetents([.medium, .large])
+  }
+}
+
 struct RoutineSheet: View {
   @State var original: Workout
   var body: some View { WorkoutEditor(workout: $original, live: false) }
@@ -16,6 +81,8 @@ struct WorkoutEditor: View {
   @State private var removing: Exercise?
   @State private var swapping: Exercise?
   @State private var editingName: Exercise?
+  @State private var editingIcon: Exercise?
+  @State private var routineIcon = false
   @State private var editingTarget: Entry?
   @State private var picking = false
   @State private var discard = false
@@ -35,9 +102,21 @@ struct WorkoutEditor: View {
     NavigationStack {
       List {
         Section {
-          TextField("Workout name", text: $workout.name, axis: .vertical).lineLimit(1...3).font(
-            .title2.bold()
-          ).frame(minHeight: 44).focused($editing)
+          HStack(spacing: 12) {
+            if !live {
+              Button {
+                editing = false
+                routineIcon = true
+              } label: {
+                Image(systemName: workout.displayIcon).font(.title2).frame(width: 44, height: 44)
+                  .background(Color.ember.opacity(0.12), in: Circle())
+              }
+              .buttonStyle(.borderless)
+              .accessibilityLabel("Change Routine Icon")
+            }
+            TextField("Workout name", text: $workout.name, axis: .vertical).lineLimit(1...3)
+              .font(.title2.bold()).frame(minHeight: 44).focused($editing)
+          }
           if live {
             HStack {
               Text(workout.started, style: .timer).monospacedDigit()
@@ -72,6 +151,10 @@ struct WorkoutEditor: View {
               } else if let i = workout.exercises.firstIndex(where: { $0.id == exercise.id }) {
                 _ = workout.exercises[i].restoreName(name)
               }
+            },
+            editIcon: {
+              editing = false
+              editingIcon = exercise
             },
             editName: {
               editing = false
@@ -120,6 +203,14 @@ struct WorkoutEditor: View {
       .sheet(item: $swapping) { original in
         SwapPicker(original: original) { name in
           workout.swapRemaining(original.id, to: name, matchingHistory: store.matchingHistory(for: name))
+        }
+      }
+      .sheet(isPresented: $routineIcon) {
+        IconPicker(title: "Routine Icon", icon: $workout.icon, defaultIcon: workout.defaultIcon)
+      }
+      .sheet(item: $editingIcon) { original in
+        if let index = workout.exercises.firstIndex(where: { $0.id == original.id }) {
+          IconPicker(title: "Exercise Icon", icon: $workout.exercises[index].icon)
         }
       }
       .sheet(item: $editingName) { original in
@@ -244,6 +335,7 @@ struct ExerciseSection: View, Equatable {
   @Binding var editingTarget: Entry?
   let completedSet: () -> Void
   let revert: () -> Void
+  let editIcon: () -> Void
   let editName: () -> Void
   let remove: () -> Void
   @AppStorage("haptics") private var haptics = true
@@ -387,6 +479,9 @@ struct ExerciseSection: View, Equatable {
       }.listRowSeparator(.hidden, edges: .bottom)
     } header: {
       HStack {
+        if let icon = snapshot.icon {
+          Image(systemName: icon).font(.headline).foregroundStyle(Color.ember).accessibilityHidden(true)
+        }
         let layout =
           large ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
         layout {
@@ -404,6 +499,7 @@ struct ExerciseSection: View, Equatable {
               .disabled(snapshot.sets.allSatisfy(\.done))
           } else {
             Button("Edit Name", systemImage: "pencil", action: editName)
+            Button("Change Icon", systemImage: "square.grid.2x2", action: editIcon)
           }
           if let prior = snapshot.priorNames?.last {
             Button("Revert Exercise", systemImage: "arrow.uturn.backward", action: revert)

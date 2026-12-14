@@ -6,11 +6,29 @@ import XCTest
 @testable import Move
 
 final class JournalTests: XCTestCase {
+  func testCustomIconsFollowTheExercise() throws {
+    var routine = Workout.routine("Strength", ["Squat"])
+    routine.icon = "flame.fill"
+    routine.exercises[0].icon = "bolt.fill"
+    let saved = try JSONDecoder().decode(Workout.self, from: JSONEncoder().encode(routine))
+    var active = saved.fresh()
+    XCTAssertEqual(active.displayIcon, "flame.fill")
+    XCTAssertEqual(active.exercises.first?.icon, "bolt.fill")
+    active.swapRemaining(active.exercises[0].id, to: "Leg Press")
+    XCTAssertNil(active.exercises.first?.icon)
+    active.swapRemaining(active.exercises[0].id, to: "Squat")
+    XCTAssertEqual(active.exercises.first?.icon, "bolt.fill")
+  }
+
   @MainActor func testRecoveryAndFinish() async throws {
     let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite")) }
     let store = Store(url: url)
-    store.start(store.journal.routines[0])
+    XCTAssertTrue(store.journal.routines.isEmpty)
+    let routine = Workout.routine("Full Body", ["Squat"])
+    store.journal.routines = [routine]
+    store.journal.schedule = [2: routine.id]
+    store.start(routine)
     store.journal.active?.exercises[0].sets[0] = Entry(weight: 30, reps: 10, done: true)
     await store.flushActive()
     let reloaded = Store(url: url)
@@ -23,7 +41,9 @@ final class JournalTests: XCTestCase {
     XCTAssertEqual(last?.exercises.count, 1)
     XCTAssertEqual(last?.volume, 300)
     XCTAssertEqual(last?.fresh().completed.count, 0)
-    XCTAssertEqual(saved.routines[0].completed.count, 0)
+    XCTAssertEqual(saved.routines.map(\.id), [routine.id])
+    XCTAssertEqual(saved.schedule, [2: routine.id])
+    XCTAssertEqual(saved.routines.first?.completed.count, 0)
   }
 
   func testWeightedRangeImport() throws {
@@ -51,7 +71,7 @@ final class JournalTests: XCTestCase {
     let date = Date.now
     let week = try XCTUnwrap(Calendar.current.dateInterval(of: .weekOfYear, for: date))
     for end in [week.start, week.end, week.start.addingTimeInterval(-1)] {
-      var session = Journal().routines[0]
+      var session = Workout.routine("Strength", ["Squat"])
       session.ended = end
       try db.insert(session)
     }
@@ -603,7 +623,7 @@ extension JournalTests {
     defer { try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite")) }
     let store = Store(url: url)
     store.journal.healthQueue = [UUID()]
-    store.start(store.journal.routines[0])
+    store.start(.routine("Strength", ["Squat"]))
     let workout = try XCTUnwrap(store.journal.active)
     store.journal.active?.exercises[0].sets[0].toggleCompletion()
     let end = workout.started.addingTimeInterval(480)
@@ -633,12 +653,12 @@ extension JournalTests {
     let store = Store(url: url)
     XCTAssertNil(store.journal.healthQueue)
     store.journal.healthQueue = []
-    store.start(store.journal.routines[0])
+    store.start(.routine("Strength", ["Squat"]))
     store.journal.active?.exercises[0].sets[0] = Entry(weight: 42, reps: 8, done: true)
     await store.finish(at: Date.now.addingTimeInterval(120))
     let db = try XCTUnwrap(store.database)
     var workout = try XCTUnwrap(db.workout(lift: "Squat"))
-    store.start(store.journal.routines[1])
+    store.start(.routine("Press", ["Bench Press"]))
     let active = store.journal.active?.id
     workout.name = "Corrected"
     workout.exercises = [Exercise(name: "Row", sets: [Entry(weight: 10, reps: 12, done: true)])]
@@ -732,7 +752,7 @@ extension JournalTests {
     let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite")) }
     let store = Store(url: url)
-    store.start(store.journal.routines[0])
+    store.start(.routine("Strength", ["Squat"]))
     let notification = expectation(description: "Journal updated after minimizing")
     withObservationTracking {
       _ = store.journal.active
@@ -801,9 +821,11 @@ extension JournalTests {
     let calendar = Calendar(identifier: .gregorian)
     let weekday = calendar.component(.weekday, from: date)
     XCTAssertNil(journal.scheduledWorkout(from: date, sessions: []))
-    let id = journal.routines[2].id
+    let routine = Workout.routine("Lower Body", ["Squat"])
+    journal.routines = [routine]
+    let id = routine.id
     journal.schedule = [weekday: id]
-    journal.routines[2].name = "Legs"
+    journal.routines[0].name = "Legs"
     journal = try JSONDecoder().decode(Journal.self, from: JSONEncoder().encode(journal))
     let next = journal.scheduledWorkout(from: date, sessions: [], calendar: calendar)
     XCTAssertEqual(next?.workout.name, "Legs")

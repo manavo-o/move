@@ -1,6 +1,56 @@
 import XCTest
 
 final class Flow: XCTestCase {
+  @MainActor func testRoutineAndExerciseIcons() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    let routine = app.staticTexts["Upper Body"].firstMatch
+    XCTAssertTrue(routine.waitForExistence(timeout: 8))
+    routine.tap()
+    app.buttons["Change Routine Icon"].tap()
+    XCTAssertTrue(app.buttons["Dumbbell"].isSelected)
+    app.buttons["Flame"].tap()
+    let options = app.buttons["Options for Bench Press"].firstMatch
+    options.tap()
+    app.buttons["Change Icon"].tap()
+    app.buttons["Bolt"].tap()
+    app.buttons["Save"].tap()
+    XCTAssertTrue(routine.waitForExistence(timeout: 5))
+    app.terminate()
+    app.launch()
+    routine.tap()
+    app.buttons["Change Routine Icon"].tap()
+    XCTAssertTrue(app.buttons["Flame"].isSelected)
+    app.buttons["Cancel"].firstMatch.tap()
+    options.tap()
+    app.buttons["Change Icon"].tap()
+    XCTAssertTrue(app.buttons["Bolt"].isSelected)
+    app.buttons["Reset Icon"].tap()
+    options.tap()
+    app.buttons["Change Icon"].tap()
+    XCTAssertFalse(app.buttons["Reset Icon"].isEnabled)
+  }
+
+  @MainActor func testFreshInstall() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString, "-emptyJournal", "YES"]
+    app.launch()
+    XCTAssertTrue(app.buttons["New Routine"].waitForExistence(timeout: 8))
+    XCTAssertTrue(app.buttons["Import"].exists)
+    XCTAssertFalse(app.staticTexts["Up Next"].exists)
+    XCTAssertFalse(app.buttons["Start Workout"].exists)
+    for name in ["Full Body", "Upper Body", "Lower Body", "Bodyweight"] {
+      XCTAssertFalse(app.staticTexts[name].firstMatch.exists)
+    }
+    app.buttons["Empty Workout"].tap()
+    XCTAssertTrue(app.buttons["Minimize"].waitForExistence(timeout: 5))
+    app.buttons["Minimize"].tap()
+    XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 5))
+  }
+
   @MainActor func testLogWorkout() {
     continueAfterFailure = false
     let app = XCUIApplication()

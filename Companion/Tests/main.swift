@@ -1,11 +1,13 @@
 import Foundation
 
 let store = Store(url: URL(fileURLWithPath: CommandLine.arguments[1]))
-store.start(store.journal.routines[0])
-store.journal.active?.exercises[0].sets[0].done = true
-store.finish()
+store.start(.routine("Strength", ["Squat"]))
+store.journal.active?.exercises[0].sets[0].toggleCompletion()
 let session = CompanionSession()
-session.start(address: "127.0.0.1", store: store, writable: true)
+Task { @MainActor in
+  await store.finish()
+  session.start(address: "127.0.0.1", store: store, writable: true)
+}
 Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { timer in
   if let code = session.code {
     print(code)

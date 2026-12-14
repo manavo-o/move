@@ -38,19 +38,21 @@ struct Entry: Codable, Identifiable, Equatable {
 struct Exercise: Codable, Identifiable, Equatable {
   var id = UUID()
   var name: String
+  var icon: String?
   var sets = (0..<3).map { _ in Entry() }
   var historyName: String?
   var historyStart: Date?
   struct Identity: Codable, Equatable {
     let id: UUID
     let name: String
+    let icon: String?
     let historyName: String?
     let historyStart: Date?
   }
 
   var priorNames: [Identity]?
   var identity: Identity {
-    Identity(id: id, name: name, historyName: historyName, historyStart: historyStart)
+    Identity(id: id, name: name, icon: icon, historyName: historyName, historyStart: historyStart)
   }
 
   mutating func restoreName(_ name: String) -> Bool {
@@ -59,6 +61,7 @@ struct Exercise: Codable, Identifiable, Equatable {
     let original = names[index]
     self.name = original.name
     id = original.id
+    icon = original.icon
     historyName = original.historyName
     historyStart = original.historyStart
     priorNames = index == 0 ? nil : Array(names.prefix(index))
@@ -77,6 +80,7 @@ struct Exercise: Codable, Identifiable, Equatable {
       historyName = historyKey == trimmed ? nil : historyKey
     } else {
       id = UUID()
+      icon = nil
       historyName = matchingHistory == trimmed ? nil : matchingHistory
       historyStart = nil
     }
@@ -90,6 +94,7 @@ struct Workout: Codable, Identifiable {
   var id = UUID()
   var name: String
   var exercises: [Exercise]
+  var icon: String?
   var started = Date.now
   var ended: Date?
   var completed: [Entry] { exercises.flatMap(\.completed) }
@@ -122,25 +127,7 @@ struct Workout: Codable, Identifiable {
 }
 
 struct Journal: Codable {
-  var routines: [Workout]
-
-  init() {
-    routines = [
-      Workout.routine(
-        "Full Body",
-        ["Squat", "Bench Press", "Dumbbell Row", "Shoulder Press", "Romanian Deadlift"]),
-      Workout.routine(
-        "Upper Body",
-        [
-          "Bench Press", "Lat Pulldown", "Shoulder Press", "Dumbbell Row", "Biceps Curl",
-          "Triceps Pushdown",
-        ]),
-      Workout.routine(
-        "Lower Body", ["Squat", "Leg Press", "Romanian Deadlift", "Reverse Lunge", "Glute Bridge"]),
-      Workout.routine("Bodyweight", ["Push-Up", "Squat", "Reverse Lunge", "Glute Bridge"]),
-    ]
-  }
-
+  var routines = [Workout]()
   var schedule: [Int: UUID]?
 
   mutating func removeRoutine(_ id: UUID) {
