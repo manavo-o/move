@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MuscleMap: View {
   @Environment(\.dynamicTypeSize) private var typeSize
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let totals: [String: Int]
   @Binding var group: String
   @State private var back = false
@@ -15,6 +16,9 @@ struct MuscleMap: View {
         Text("Front").tag(false)
         Text("Back").tag(true)
       }.pickerStyle(.segmented)
+        .onChange(of: back) {
+          if back && ["Core", "Chest"].contains(group) || !back && group == "Back" { group = "" }
+        }
       let layout = typeSize >= .xxLarge ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())
       layout {
         ZStack {
@@ -41,20 +45,27 @@ struct MuscleMap: View {
             }.scaleEffect(x: mirror ? -1 : 1)
           }
         }.frame(width: 145, height: 245)
+          .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: group)
+          .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: back)
         VStack(spacing: 0) {
           ForEach(Catalog.groups, id: \.self) { name in
             Button {
               group = group == name ? "" : name
+              guard !group.isEmpty else { return }
               if name == "Back" { back = true }
               if ["Chest", "Core"].contains(name) { back = false }
             } label: {
+              let count = counts[name, default: 0]
               HStack {
-                if group == name { Image(systemName: "checkmark").font(.caption) }
                 Text(name)
+                if group == name {
+                  Image(systemName: "checkmark").font(.caption.bold()).accessibilityHidden(true)
+                }
                 Spacer()
-                Text("\(counts[name, default: 0])").monospacedDigit()
+                Text("\(count)").monospacedDigit().fontWeight(.semibold)
               }.font(.subheadline).frame(minHeight: 44).contentShape(Rectangle())
             }.foregroundStyle(group == name ? Color.ember : .primary).buttonStyle(.plain)
+              .accessibilityAddTraits(group == name ? .isSelected : [])
           }
         }
       }
@@ -71,10 +82,13 @@ struct MuscleMap: View {
       path.closeSubpath()
     }
     return shape.fill(
-      name == group
-        ? Color.ember
-        : amount > 0 ? Color.ember.opacity(0.45 + 0.45 * amount) : Color.secondary.opacity(0.28)
+      amount > 0 ? Color.ember.opacity(0.28 + 0.72 * pow(amount, 0.75)) : Color.secondary.opacity(0.22)
     )
+    .overlay {
+      if name == group {
+        shape.stroke(amount > 0 ? Color.primary : Color.ember, lineWidth: 1.5)
+      }
+    }
     .contentShape(shape).onTapGesture { group = group == name ? "" : name }.accessibilityHidden(
       true)
   }

@@ -45,9 +45,9 @@ struct CompanionView: View {
             session.start(address: address, store: store, writable: writable)
           }
           if noAddress {
-            Text("Connect to a Wi-Fi network with IPv4 and try again.")
+            Label("Connect to a Wi-Fi network with IPv4 and try again.", systemImage: "wifi.slash")
           } else if let error = session.error {
-            Text(error)
+            Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.primary, .orange)
           }
         }
       } footer: {

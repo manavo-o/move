@@ -217,7 +217,13 @@ struct HistoryImporter: View {
   @State private var stage: HistoryStage?
   @State private var job: Task<Void, Never>?
   @State private var status = ""
-  @State private var message = ""
+  private enum Notice {
+    case saved(String)
+    case unchanged(String)
+    case stopped
+    case failed(String)
+  }
+  @State private var notice: Notice?
   @State private var archives = [URL]()
 
   var body: some View {
@@ -255,7 +261,7 @@ struct HistoryImporter: View {
           Button("Discard Preview", role: .destructive) {
             self.stage = nil
             keep = false
-            message = ""
+            notice = nil
           }
         } else {
           Section {
@@ -296,19 +302,30 @@ struct HistoryImporter: View {
                       do {
                         try FileManager.default.removeItem(at: file.deletingLastPathComponent())
                         archives.removeAll { $0 == file }
-                      } catch { message = error.localizedDescription }
+                      } catch { notice = .failed(error.localizedDescription) }
                     }
                   }
               }
             }
           }
         }
-        if !message.isEmpty { Text(message) }
+        switch notice {
+        case .saved(let text):
+          Label(text, systemImage: "checkmark.circle.fill").foregroundStyle(.primary, .green)
+        case .unchanged(let text):
+          Label(text, systemImage: "info.circle")
+        case .stopped:
+          Label("Import stopped. No changes saved.", systemImage: "pause.circle")
+        case .failed(let text):
+          Label(text, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.primary, .orange)
+        case nil:
+          EmptyView()
+        }
       }
       .navigationTitle("Import History").navigationBarTitleDisplayMode(.inline)
       .toolbar { Button("Done") { dismiss() }.disabled(job != nil) }
       .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { result in
-        do { run(file: try result.get()) } catch { message = error.localizedDescription }
+        do { run(file: try result.get()) } catch { notice = .failed(error.localizedDescription) }
       }
     }
     .task(id: store.revision) {
@@ -330,7 +347,7 @@ struct HistoryImporter: View {
   private func run(file: URL?, mapping: [String]? = nil) {
     guard let url = store.database?.url, job == nil else { return }
     status = file == nil ? "Saving workouts…" : "Reading file…"
-    message = ""
+    notice = nil
     let update: @MainActor @Sendable (String) -> Void = { status = $0 }
     let preview = stage
     let saveFile = keep
@@ -367,10 +384,15 @@ struct HistoryImporter: View {
           stage = nil
           keep = false
           await store.refresh()
-          message = "Added \(result.added) workouts. Skipped \(result.skipped) duplicates."
+          let workouts = result.added == 1 ? "workout" : "workouts"
+          let duplicates = result.skipped == 1 ? "duplicate" : "duplicates"
+          let skipped = result.skipped > 0 ? " Skipped \(result.skipped) \(duplicates)." : ""
+          notice = result.added == 0
+            ? .unchanged("No new workouts." + skipped)
+            : .saved("Added \(result.added) \(workouts)." + skipped)
         }
-      } catch is CancellationError { message = "Import stopped. No changes saved." } catch {
-        message = error.localizedDescription
+      } catch is CancellationError { notice = .stopped } catch {
+        notice = .failed(error.localizedDescription)
       }
     }
   }

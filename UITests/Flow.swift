@@ -40,6 +40,8 @@ final class Flow: XCTestCase {
     app.launch()
     XCTAssertTrue(app.buttons["New Routine"].waitForExistence(timeout: 8))
     XCTAssertTrue(app.buttons["Import"].exists)
+    XCTAssertTrue(app.staticTexts["First workout"].exists)
+    capture("First workout")
     XCTAssertFalse(app.staticTexts["Up Next"].exists)
     XCTAssertFalse(app.buttons["Start Workout"].exists)
     for name in ["Full Body", "Upper Body", "Lower Body", "Bodyweight"] {
@@ -47,8 +49,32 @@ final class Flow: XCTestCase {
     }
     app.buttons["Empty Workout"].tap()
     XCTAssertTrue(app.buttons["Minimize"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["Add Exercise"].isHittable)
+    capture("Empty workout editor")
     app.buttons["Minimize"].tap()
     XCTAssertTrue(app.buttons["Resume"].waitForExistence(timeout: 5))
+  }
+
+  @MainActor func testWorkoutRecap() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.buttons["Start Workout"].tap()
+    app.buttons["Complete set 1"].firstMatch.tap()
+    app.buttons["Skip"].firstMatch.tap()
+    app.buttons["Finish"].tap()
+    app.buttons["Finish Workout"].tap()
+    let recap = app.buttons["View workout recap"]
+    XCTAssertTrue(recap.waitForExistence(timeout: 5))
+    recap.tap()
+    XCTAssertTrue(app.navigationBars["Workout Recap"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Full Body"].exists)
+    XCTAssertTrue(app.staticTexts["Squat"].firstMatch.exists)
+    XCTAssertFalse(app.buttons["Repeat Workout"].exists)
+    capture("Workout recap")
+    app.buttons["Done"].tap()
+    XCTAssertTrue(app.buttons["Start Workout"].waitForExistence(timeout: 5))
   }
 
   @MainActor func testLogWorkout() {
@@ -162,6 +188,7 @@ extension Flow {
     let row = app.staticTexts["Upper Body"].firstMatch
     XCTAssertTrue(row.waitForExistence(timeout: 8))
     capture("Today")
+    if !row.isHittable { app.swipeUp() }
     row.swipeLeft()
     let delete = app.buttons["Delete"].firstMatch
     XCTAssertTrue(delete.waitForExistence(timeout: 4))
@@ -169,6 +196,7 @@ extension Flow {
     delete.tap()
     app.alerts.buttons["Cancel"].tap()
     XCTAssertTrue(row.exists)
+    if !app.buttons["Start Workout"].isHittable { app.swipeDown() }
     app.buttons["Start Workout"].tap()
     let complete = app.buttons["Complete set 1"].firstMatch
     XCTAssertTrue(complete.waitForExistence(timeout: 5))
@@ -285,6 +313,7 @@ extension Flow {
     for label in ["Best weight", "Most reps", "1M", "3M", "1Y", "All"] {
       pickers[label].tap()
     }
+    XCTAssertTrue(app.staticTexts["One workout in this period. Trends appear after two."].waitForExistence(timeout: 5))
     capture("Strength and periods")
     app.swipeUp()
     pickers["Back"].tap()
@@ -293,6 +322,8 @@ extension Flow {
     capture("Muscle selection")
     app.tabBars.buttons["History"].tap()
     app.staticTexts["Full Body"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Repeat Workout"].waitForExistence(timeout: 5))
+    capture("Saved workout details")
     app.buttons["Repeat Workout"].tap()
     XCTAssertTrue(app.buttons["Minimize"].waitForExistence(timeout: 5))
     app.buttons["Minimize"].tap()
@@ -529,6 +560,8 @@ extension Flow {
     app.buttons["Start Workout"].tap()
     app.buttons["Complete set 1"].firstMatch.tap()
     app.buttons["Skip"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Skip"].firstMatch.waitForNonExistence(timeout: 3))
+    XCTAssertTrue(app.staticTexts["1 set done"].exists)
     app.buttons["Options for Squat"].firstMatch.tap()
     app.buttons["Swap Exercise"].firstMatch.tap()
     let search = app.searchFields.firstMatch
@@ -550,6 +583,7 @@ extension Flow {
     app.buttons["Edit"].firstMatch.tap()
     app.buttons["Add Set"].firstMatch.tap()
     app.buttons["Save"].tap()
+    XCTAssertTrue(app.buttons["Save"].waitForNonExistence(timeout: 5))
     XCTAssertTrue(app.buttons["Repeat Workout"].waitForExistence(timeout: 5))
     XCTAssertEqual(app.staticTexts.matching(identifier: "8 reps").count, 2)
   }
@@ -582,11 +616,16 @@ extension Flow {
     app.launch()
     let goal = app.staticTexts["Weekly Goal"].firstMatch
     XCTAssertTrue(goal.waitForExistence(timeout: 8))
+    app.buttons["Weekly Schedule"].firstMatch.tap()
+    XCTAssertTrue(app.navigationBars["Weekly Schedule"].waitForExistence(timeout: 5))
+    app.buttons["Cancel"].tap()
+    XCTAssertTrue(app.navigationBars["Weekly Schedule"].waitForNonExistence(timeout: 5))
     goal.press(forDuration: 1.2)
     let editSchedule = app.buttons["Edit Schedule"].firstMatch
     XCTAssertTrue(editSchedule.waitForExistence(timeout: 5))
     editSchedule.tap()
     XCTAssertTrue(app.navigationBars["Weekly Schedule"].waitForExistence(timeout: 5))
+    capture("Weekly schedule")
     for day in Calendar.current.standaloneWeekdaySymbols {
       XCTAssertTrue(
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", day)).firstMatch
@@ -647,6 +686,22 @@ final class Performance: XCTestCase {
 }
 
 extension Flow {
+  @MainActor func testRestBetweenExercises() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.buttons["Start Workout"].tap()
+    for number in 1...3 {
+      app.buttons["Complete set \(number)"].firstMatch.tap()
+      let skip = app.buttons["Skip"].firstMatch
+      XCTAssertTrue(skip.waitForExistence(timeout: 5))
+      skip.tap()
+      XCTAssertTrue(skip.waitForNonExistence(timeout: 3))
+    }
+    XCTAssertTrue(app.staticTexts["3 sets done"].exists)
+  }
+
   @MainActor func testLastUncheckedSetEndsRest() {
     continueAfterFailure = false
     let app = XCUIApplication()
@@ -668,6 +723,10 @@ extension Flow {
     XCTAssertTrue(app.staticTexts["3 sets done"].waitForExistence(timeout: 5))
     XCTAssertTrue(skip.waitForNonExistence(timeout: 5))
     XCTAssertFalse(app.staticTexts["restCountdown"].exists)
+    app.buttons["Undo set 3"].firstMatch.tap()
+    app.buttons["Complete set 3"].firstMatch.tap()
+    XCTAssertTrue(app.staticTexts["3 sets done"].waitForExistence(timeout: 5))
+    XCTAssertFalse(skip.waitForExistence(timeout: 1))
   }
 }
 

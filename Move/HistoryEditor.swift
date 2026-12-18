@@ -40,7 +40,7 @@ struct HistoryEditor: View {
           Section {
             ForEach($lift.sets) { $entry in
               ViewThatFits(in: .horizontal) {
-                HStack { fields($entry, timed: lift.timed) }
+                HStack(spacing: 16) { fields($entry, timed: lift.timed) }
                 VStack { fields($entry, timed: lift.timed) }
               }
             }.onDelete { lift.sets.remove(atOffsets: $0) }
@@ -107,6 +107,9 @@ struct HistoryEditor: View {
           set: { entry.wrappedValue.weight = ($0 ?? 0) / scale }
         ), format: .number.precision(.fractionLength(0...2))
       ).keyboardType(.decimalPad)
+        .multilineTextAlignment(.trailing).monospacedDigit()
+        .padding(.horizontal, 10).frame(minWidth: 70, maxWidth: 100, minHeight: 44)
+        .background(.quaternary.opacity(0.55), in: .rect(cornerRadius: 10))
     }
     LabeledContent(timed ? "Seconds" : "Reps") {
       TextField(
@@ -116,6 +119,9 @@ struct HistoryEditor: View {
           set: { entry.wrappedValue.reps = $0 ?? 0 }
         ), format: .number.grouping(.never)
       ).keyboardType(.numberPad)
+        .multilineTextAlignment(.trailing).monospacedDigit()
+        .padding(.horizontal, 10).frame(minWidth: 70, maxWidth: 100, minHeight: 44)
+        .background(.quaternary.opacity(0.55), in: .rect(cornerRadius: 10))
     }
   }
 }

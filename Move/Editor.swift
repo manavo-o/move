@@ -72,6 +72,8 @@ struct RoutineSheet: View {
 }
 
 struct WorkoutEditor: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(Store.self) private var store
   @Environment(\.dismiss) private var dismiss
   @Binding var workout: Workout
@@ -118,13 +120,22 @@ struct WorkoutEditor: View {
               .font(.title2.bold()).frame(minHeight: 44).focused($editing)
           }
           if live {
-            HStack {
-              Text(workout.started, style: .timer).monospacedDigit()
-              Spacer()
-              Text(
-                completedCount == 1 ? "1 set done" : "\(completedCount) sets done"
-              ).foregroundStyle(.secondary)
-            }
+            let layout = typeSize >= .xxLarge
+              ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+              : AnyLayout(HStackLayout())
+            layout {
+              HStack(spacing: 8) {
+                Image(systemName: "stopwatch").foregroundStyle(Color.ember).accessibilityHidden(true)
+                Text(workout.started, style: .timer).monospacedDigit().fixedSize()
+              }
+              if typeSize < .xxLarge { Spacer() }
+              HStack(spacing: 9) {
+                GoalRing(value: completedCount, total: workout.setCount, size: 19)
+                Text(completedCount == 1 ? "1 set done" : "\(completedCount) sets done")
+                  .contentTransition(.numericText(value: Double(completedCount)))
+                  .animation(reduceMotion ? nil : .snappy, value: completedCount)
+              }
+            }.font(.system(.headline, design: .rounded)).padding(.vertical, 4)
           } else if store.journal.active == nil {
             Button("Start Workout", systemImage: "play.fill") {
               save()
@@ -140,8 +151,11 @@ struct WorkoutEditor: View {
             previous: priorSets[exercise.historyKey]?.sets ?? [],
             editingTarget: $editingTarget,
             completedSet: {
-              let seconds = workout.hasPendingSets ? store.journal.rest : 0
-              Task { await TimerControl.shared.start(seconds, name: exercise.name) }
+              guard workout.hasPendingSets else {
+                TimerControl.shared.stop()
+                return
+              }
+              TimerControl.shared.start(store.journal.rest, name: exercise.name)
             },
             revert: {
               editing = false
@@ -165,9 +179,28 @@ struct WorkoutEditor: View {
             removing = exercise
           }
         }.onMove { workout.exercises.move(fromOffsets: $0, toOffset: $1) }
-        Button("Add Exercise", systemImage: "plus") { picking = true }
+        if workout.exercises.isEmpty {
+          VStack(spacing: 12) {
+            Image(systemName: "dumbbell.fill").font(.largeTitle).foregroundStyle(Color.ember)
+              .accessibilityHidden(true)
+            Text("Choose your first exercise").font(.headline)
+            Button {
+              picking = true
+            } label: {
+              HStack(spacing: 8) {
+                Image(systemName: "plus").accessibilityHidden(true)
+                Text("Add Exercise")
+              }
+            }.buttonStyle(.borderedProminent).controlSize(.large)
+          }.multilineTextAlignment(.center).padding(.vertical, 24).frame(maxWidth: .infinity)
+            .listRowBackground(Color.clear)
+        } else {
+          Button("Add Exercise", systemImage: "plus") { picking = true }
+        }
         if live {
-          Button("Discard Workout", role: .destructive) { discard = true }
+          Section {
+            Button("Discard Workout", role: .destructive) { discard = true }
+          }
         }
       }
       .task(id: [workout.name, String(store.revision)] + workout.exercises.map(\.historyKey)) {
@@ -272,7 +305,12 @@ struct WorkoutEditor: View {
           }
         }
       }
-      .safeAreaInset(edge: .bottom) { if live && !editing { RestBar() } }
+      .safeAreaInset(edge: .bottom, spacing: 0) {
+        if live && !editing && TimerControl.shared.timer != nil {
+          RestBar().padding(.vertical, 6).frame(maxWidth: .infinity)
+            .background(Color(uiColor: .systemGroupedBackground))
+        }
+      }
       .sheet(isPresented: $picking) {
         ExercisePicker { name in
           let match = store.matchingHistory(for: name)
@@ -289,7 +327,7 @@ struct WorkoutEditor: View {
         Button("Discard", role: .destructive) { close(save: false) }
       }
       .confirmationDialog(
-        "Save \(completedCount) completed sets?", isPresented: $finish,
+        completedCount == 1 ? "Save 1 completed set?" : "Save \(completedCount) completed sets?", isPresented: $finish,
         titleVisibility: .visible
       ) {
         Button("Finish Workout") { close(save: true) }
@@ -318,6 +356,7 @@ struct WorkoutEditor: View {
 }
 
 struct ExerciseSection: View, Equatable {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let snapshot: Exercise
   let index: Int
 
@@ -425,7 +464,8 @@ struct ExerciseSection: View, Equatable {
               format: .number.precision(.fractionLength(0...2))
             )
             .keyboardType(.decimalPad).frame(maxWidth: .infinity, minHeight: 44)
-            .background(.quaternary.opacity(0.55), in: .rect(cornerRadius: 10))
+            .background(Color(uiColor: .tertiarySystemGroupedBackground), in: .rect(cornerRadius: 10))
+            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.18)) }
             .accessibilityLabel("Set \(index) weight")
             if large { Text(timed ? "Seconds" : "Reps") }
             TextField(
@@ -435,7 +475,8 @@ struct ExerciseSection: View, Equatable {
                 set: { entry.wrappedValue.reps = $0 ?? 0 }), format: .number.grouping(.never)
             )
             .keyboardType(.numberPad).frame(maxWidth: .infinity, minHeight: 44)
-            .background(.quaternary.opacity(0.55), in: .rect(cornerRadius: 10))
+            .background(Color(uiColor: .tertiarySystemGroupedBackground), in: .rect(cornerRadius: 10))
+            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.18)) }
             .accessibilityLabel("Set \(index) repetitions or seconds")
             .accessibilityHint("Target \(item.goal.label)")
             Button {
@@ -445,6 +486,8 @@ struct ExerciseSection: View, Equatable {
             } label: {
               HStack {
                 Image(systemName: item.done ? "checkmark.circle.fill" : "circle")
+                  .contentTransition(.symbolEffect(.replace))
+                  .animation(reduceMotion ? nil : .snappy, value: item.done)
                   .font(.title2).foregroundStyle(item.done ? Color.green : Color.secondary)
                   .frame(width: 44, height: 44).contentShape(Rectangle())
                 if typeSize.isAccessibilitySize {
@@ -461,6 +504,10 @@ struct ExerciseSection: View, Equatable {
               .accessibilityLabel(item.done ? "Undo set \(index)" : "Complete set \(index)")
           }
         }.multilineTextAlignment(.center).textFieldStyle(.plain).monospacedDigit().focused(editing)
+          .listRowBackground(
+            Color(uiColor: .secondarySystemGroupedBackground)
+              .overlay(Color.green.opacity(live && item.done && item.isValid ? 0.09 : 0))
+              .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: item.done))
         if (item.done || !live) && !item.isValid {
           Text("Set \(index) needs a nonnegative weight and at least one rep or second.")
             .font(.footnote).foregroundStyle(.red)
@@ -523,41 +570,58 @@ struct ExerciseSection: View, Equatable {
 }
 
 struct RestBar: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.dynamicTypeSize) private var typeSize
+  @ScaledMetric(relativeTo: .headline) private var buttonDiameter: CGFloat = 44
   private let control = TimerControl.shared
 
   var body: some View {
-    if let timer = control.timer, timer.phase != .ringing {
-      let paused = timer.phase.deadline == nil
-      let layout = typeSize.isAccessibilitySize
-        ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(spacing: 10))
-      layout {
-        HStack {
-          Image(systemName: timer.usesAlarm ? "timer" : "bell.slash")
-            .foregroundStyle(Color.ember)
-            .accessibilityLabel(timer.usesAlarm ? "Rest timer" : "Silent rest timer")
-          RestTime(phase: timer.phase).font(.title2.weight(.medium)).fixedSize()
-            .accessibilityIdentifier("restCountdown")
+    VStack {
+      if control.timer?.phase == .ringing {
+        Button("Rest Complete", systemImage: "checkmark.circle.fill", action: control.stop)
+          .buttonStyle(.glassProminent).controlSize(.large)
+      } else if let timer = control.timer {
+        let paused = timer.phase.deadline == nil
+        let stacked = typeSize >= .xxLarge
+        let diameter = min(62, max(44, buttonDiameter))
+        let layout = stacked
+          ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(spacing: 10))
+        layout {
+          HStack {
+            Image(systemName: timer.usesAlarm ? "timer" : "bell.slash")
+              .foregroundStyle(Color.ember)
+              .accessibilityLabel(timer.usesAlarm ? "Rest timer" : "Silent rest timer")
+            RestTime(phase: timer.phase).font(.system(.title2, design: .rounded, weight: .bold)).fixedSize()
+              .accessibilityIdentifier("restCountdown")
+          }
+          if !stacked { Spacer(minLength: 0) }
+          HStack(spacing: 8) {
+            Button(action: control.togglePause) {
+              Label(paused ? "Resume timer" : "Pause timer", systemImage: paused ? "play.fill" : "pause.fill")
+                .labelStyle(.iconOnly).contentTransition(.symbolEffect(.replace))
+                .animation(reduceMotion ? nil : .snappy, value: paused)
+                .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                .frame(width: diameter, height: diameter)
+                .background((paused ? Color.green : Color.ember).opacity(0.16), in: .circle)
+            }.foregroundStyle(paused ? Color.green : Color.ember)
+            if !paused {
+              Button("+30s") { Task { await control.extend() } }
+                .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                .lineLimit(1).minimumScaleFactor(0.65).frame(minWidth: 48, minHeight: 44)
+            }
+            Button(action: control.stop) {
+              Label("Skip", systemImage: "xmark").labelStyle(.iconOnly)
+                .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                .frame(width: diameter, height: diameter).background(.quaternary, in: .circle)
+            }
+          }.buttonStyle(.plain).font(.headline)
         }
-        if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
-        HStack(spacing: 8) {
-          Button(action: control.togglePause) {
-            Label(paused ? "Resume timer" : "Pause timer", systemImage: paused ? "play.fill" : "pause.fill")
-              .labelStyle(.iconOnly).frame(width: 44, height: 44)
-              .background((paused ? Color.green : Color.ember).opacity(0.16), in: .circle)
-          }.foregroundStyle(paused ? Color.green : Color.ember)
-          if !paused {
-            Button("+30s") { Task { await control.extend() } }
-              .frame(minWidth: 48, minHeight: 44)
-          }
-          Button(action: control.stop) {
-            Label("Skip", systemImage: "xmark").labelStyle(.iconOnly)
-              .frame(width: 44, height: 44).background(.quaternary, in: .circle)
-          }
-        }.buttonStyle(.plain).font(.headline)
+        .frame(maxWidth: .infinity)
+        .padding(.leading, stacked ? 10 : 18).padding(.trailing, 10).padding(.vertical, stacked ? 5 : 8)
+        .contentShape(Rectangle())
+        .glassEffect(.regular, in: .rect(cornerRadius: 30)).padding(.horizontal)
+        .transition(.identity)
       }
-      .padding(.leading, 18).padding(.trailing, 10).padding(.vertical, 8)
-      .glassEffect(.regular, in: .rect(cornerRadius: 30)).padding(.horizontal)
     }
   }
 }

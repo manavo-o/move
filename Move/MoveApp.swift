@@ -11,6 +11,7 @@ extension Color {
 }
 
 @main struct MoveApp: App {
+  @AppStorage("followSystemAppearance") private var followSystemAppearance = false
   @State private var health = HealthExport()
   @State private var store: Store?
   private let opening = Task.detached(priority: .userInitiated) { MoveApp.makeStore() }
@@ -53,9 +54,14 @@ extension Color {
     WindowGroup {
       if let store {
         JournalView(store: store, health: health)
+          .preferredColorScheme(followSystemAppearance ? nil : .dark)
       } else {
-        ProgressView().task {
-          store = await opening.value
+        ProgressView().preferredColorScheme(followSystemAppearance ? nil : .dark).task {
+          let opened = await opening.value
+          if opened.journal.active == nil && TimerControl.shared.timer != nil {
+            TimerControl.shared.stop()
+          }
+          store = opened
         }
       }
     }
@@ -64,6 +70,9 @@ extension Color {
 
 private struct JournalView: View {
   @Environment(\.scenePhase) private var scenePhase
+  @State private var savedWorkout = false
+  @State private var showingRecap = false
+  @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
   let store: Store
   let health: HealthExport
 
@@ -74,7 +83,7 @@ private struct JournalView: View {
       Tab("History", systemImage: "calendar") { History() }
       Tab("Progress", systemImage: "chart.xyaxis.line") { Progress() }
     }
-    .tabViewBottomAccessory(isEnabled: store.journal.active != nil) {
+    .tabViewBottomAccessory(isEnabled: store.journal.active != nil || savedWorkout) {
       if let workout = store.journal.active {
         Button {
           store.presenting = true
@@ -83,10 +92,49 @@ private struct JournalView: View {
             Image(systemName: workout.displayIcon).foregroundStyle(Color.ember)
             Text(workout.name).font(.headline).lineLimit(1)
             Spacer()
-            Text(workout.started, style: .timer).monospacedDigit().fixedSize()
+            if let timer = TimerControl.shared.timer {
+              Image(systemName: timer.phase == .ringing ? "bell.fill" : timer.phase.deadline == nil ? "pause.fill" : "timer")
+                .foregroundStyle(Color.ember)
+              RestTime(phase: timer.phase).fixedSize()
+            } else {
+              Text(workout.started, style: .timer).monospacedDigit().fixedSize()
+            }
             Image(systemName: "chevron.up").font(.caption.bold())
           }.padding(.horizontal).frame(minHeight: 44).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("Open active workout")
+      } else if savedWorkout {
+        Button {
+          showingRecap = true
+          savedWorkout = false
+        } label: {
+          HStack {
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            ViewThatFits {
+              Text("Workout saved")
+              Text("Saved")
+            }.font(.headline)
+            Spacer()
+            Text("View recap").foregroundStyle(Color.ember)
+            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+          }.lineLimit(1).padding(.horizontal).frame(minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel("View workout recap")
+      }
+    }
+    .task(id: store.finishes) {
+      guard store.finishes > 0 else { return }
+      savedWorkout = true
+      try? await Task.sleep(for: .seconds(voiceOver ? 20 : 7))
+      if !Task.isCancelled { savedWorkout = false }
+    }
+    .onChange(of: store.journal.active?.id) {
+      if store.journal.active != nil { savedWorkout = false }
+    }
+    .sheet(isPresented: $showingRecap) {
+      if let id = store.lastFinishedID {
+        NavigationStack {
+          SessionDestination(id: id.uuidString, readOnly: true)
+            .toolbar { Button("Done") { showingRecap = false } }
+        }
       }
     }
     .sheet(isPresented: $model.presenting) {
@@ -120,6 +168,8 @@ private struct JournalView: View {
 }
 
 extension Workout {
+  var setCount: Int { exercises.reduce(0) { $0 + $1.sets.count } }
+
   var displayIcon: String { icon ?? defaultIcon }
 
   var defaultIcon: String {
@@ -132,10 +182,146 @@ extension Workout {
   }
 }
 
+private struct SunPlate: View {
+  private let ivory = Color(red: 1, green: 0.96, blue: 0.78)
+  private let gold = Color(red: 1, green: 0.59, blue: 0.15)
+  private let bronze = Color(red: 0.55, green: 0.19, blue: 0.04)
+
+  var body: some View {
+    ZStack {
+      Circle().fill(LinearGradient(colors: [ivory, gold, bronze],
+        startPoint: .topLeading, endPoint: .bottomTrailing))
+      Circle().strokeBorder(ivory.opacity(0.85), lineWidth: 1)
+      Circle().fill(LinearGradient(colors: [gold, ivory, gold],
+        startPoint: .topLeading, endPoint: .bottomTrailing))
+        .overlay {
+          Circle().strokeBorder(LinearGradient(colors: [bronze, ivory],
+            startPoint: .top, endPoint: .bottom), lineWidth: 2)
+        }.padding(6)
+      ForEach(0..<2, id: \.self) { side in
+        Text("20 KG").font(.system(size: 8, weight: .heavy, design: .rounded))
+          .tracking(0.5).foregroundStyle(bronze).shadow(color: ivory, radius: 0.5, y: 1)
+          .offset(y: -21).rotationEffect(.degrees(Double(side) * 180))
+        Capsule().fill(bronze.opacity(0.55)).frame(width: 3, height: 12)
+          .offset(x: side == 0 ? -22 : 22)
+      }
+      Circle().fill(LinearGradient(colors: [ivory, gold, bronze],
+        startPoint: .top, endPoint: .bottom)).frame(width: 28, height: 28)
+        .shadow(color: bronze.opacity(0.6), radius: 1, y: 1)
+      Circle().fill(LinearGradient(colors: [bronze, ivory, gold],
+        startPoint: .top, endPoint: .bottom)).frame(width: 20, height: 20)
+      Circle().fill(Color(red: 0.27, green: 0.11, blue: 0.13)).frame(width: 13, height: 13)
+    }.compositingGroup().shadow(color: gold.opacity(0.8), radius: 20)
+  }
+}
+
+private struct SummitSky: View {
+  let progress: CGFloat
+  let compact: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    let height: CGFloat = compact ? 228 : 346
+    let horizon = height * 0.61
+    ZStack(alignment: .top) {
+      LinearGradient(stops: [
+        .init(color: Color(red: 0.03, green: 0.037, blue: 0.08), location: 0),
+        .init(color: Color(red: 0.145, green: 0.115, blue: 0.22), location: 0.31),
+        .init(color: Color(red: 0.62, green: 0.25, blue: 0.23), location: 0.55),
+        .init(color: Color(red: 1, green: 0.54, blue: 0.25), location: 0.69),
+        .init(color: .black, location: 1)
+      ], startPoint: .top, endPoint: .bottom)
+      RadialGradient(colors: [.orange.opacity(0.65), .orange.opacity(0.15), .clear],
+        center: UnitPoint(x: 0.5, y: 0.59), startRadius: 12, endRadius: 177)
+      Canvas { context, size in
+        for i in 1...104 {
+          let x = CGFloat((i * 197) % 521) / 521 * size.width
+          let y = CGFloat((i * i * 23) % 541) / 541 * horizon
+          let radius: CGFloat = i.isMultiple(of: 13) ? 0.95 : 0.48
+          let star = CGRect(x: x, y: y, width: radius * 2, height: radius * 2)
+          context.fill(Path(ellipseIn: star), with: .color(.white.opacity(0.45)))
+        }
+      }
+      if !compact {
+        ZStack {
+          Circle().stroke(.white.opacity(progress > 0 ? 0.35 : 0), lineWidth: 1)
+          Circle().trim(from: 0, to: progress)
+            .stroke(.white, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+            .rotationEffect(.degrees(-90))
+            .animation(reduceMotion ? nil : .smooth(duration: 0.65), value: progress)
+          SunPlate().padding(8)
+        }.frame(width: 92, height: 92).offset(y: horizon - 75)
+      }
+      Canvas { context, size in
+        let ridges: [[CGFloat]] = [
+          [0.43,0.51,0.48,0.57,0.53,0.63,0.68,0.63,0.56,0.59,0.48,0.4,0.45],
+          [0.52,0.44,0.57,0.61,0.66,0.69,0.73,0.67,0.63,0.54,0.6,0.54,0.52],
+          [0.49,0.59,0.62,0.69,0.71,0.76,0.77,0.74,0.7,0.65,0.56,0.48,0.39],
+          [0.42,0.53,0.65,0.71,0.78,0.82,0.84,0.79,0.76,0.71,0.67,0.65,0.55],
+          [0.64,0.69,0.76,0.79,0.84,0.89,0.87,0.83,0.8,0.74,0.7,0.61,0.52]
+        ]
+        let colors = [Color(red: 0.69, green: 0.29, blue: 0.22),
+          Color(red: 0.43, green: 0.19, blue: 0.21), Color(red: 0.23, green: 0.11, blue: 0.16),
+          Color(red: 0.105, green: 0.066, blue: 0.105), Color.black]
+        for (layer, ridge) in ridges.enumerated() {
+          var path = Path()
+          path.move(to: CGPoint(x: 0, y: size.height))
+          for sample in 0...360 {
+            let position = CGFloat(sample) / 30
+            let i = min(11, Int(position))
+            let level = ridge[i] + (ridge[i + 1] - ridge[i]) * (position - CGFloat(i))
+            let phase = CGFloat(sample + layer * 41)
+            let noise = sin(phase * 0.29) * 1.7 + sin(phase * 0.83) + sin(phase * 2.31) * 0.72
+            path.addLine(to: CGPoint(x: size.width * position / 12, y: size.height * level + noise))
+          }
+          path.addLine(to: CGPoint(x: size.width, y: size.height))
+          path.closeSubpath()
+          context.fill(path, with: .linearGradient(Gradient(colors: [colors[layer], .black]),
+            startPoint: CGPoint(x: 0, y: horizon), endPoint: CGPoint(x: 0, y: size.height)))
+        }
+      }
+      LinearGradient(colors: [.clear, .black], startPoint: UnitPoint(x: 0.5, y: 0.63),
+        endPoint: UnitPoint(x: 0.5, y: 0.91))
+    }.frame(height: height).accessibilityHidden(true).allowsHitTesting(false)
+  }
+}
+
+private struct SummitBackground: ViewModifier {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var skyOffset: CGFloat = 0
+  let progress: CGFloat
+  let compact: Bool
+
+  func body(content: Content) -> some View {
+    content
+      .scrollContentBackground(.hidden)
+      .toolbarBackground(Color.black, for: .navigationBar)
+      .toolbarBackgroundVisibility(skyOffset > 8 ? .visible : .hidden, for: .navigationBar)
+      .background {
+        Color.black.overlay(alignment: .top) {
+          SummitSky(progress: progress, compact: compact)
+            .offset(y: reduceMotion ? 0 : -skyOffset * 0.75)
+            .opacity(max(0, 1 - Double(skyOffset) / (compact ? 80 : 175)))
+        }.ignoresSafeArea()
+      }
+      .onScrollGeometryChange(for: CGFloat.self) { geometry in
+        min(180, max(0, geometry.contentOffset.y + geometry.contentInsets.top)).rounded()
+      } action: { _, value in
+        skyOffset = value
+      }
+  }
+}
+
 struct Today: View {
+  @Environment(\.verticalSizeClass) private var verticalSize
+  private var compact: Bool { typeSize.isAccessibilitySize || verticalSize == .compact }
   @Environment(Store.self) private var store
   @Environment(\.dynamicTypeSize) private var typeSize
+  @Environment(\.scenePhase) private var scenePhase
   @State private var settings = false
+  @State private var alarmAccess = AlarmManager.shared.authorizationState
+  @AppStorage("dismissedSilentRestNotice") private var dismissedSilentRest = false
+  @State private var revealedRoutine: UUID?
   @State private var deleting: Workout?
   @State private var workouts = [SessionRow]()
   @State private var editingSchedule = false
@@ -152,47 +338,60 @@ struct Today: View {
       List {
         Section {
           TimelineView(.periodic(from: .now, by: 60)) { time in
-            Week(date: time.date, journal: journal, workouts: $workouts)
+            let next = journal.scheduledWorkout(from: time.date, sessions: workouts)
+            if let featured = journal.active ?? next?.workout ?? fallback {
+              ScheduleCard(content: feature(featured, scheduled: next?.date)) {
+                editingSchedule = true
+              }
+            } else {
+              feature(nil, scheduled: nil)
+            }
+          }
+          .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+        }.listSectionMargins(.horizontal, 20)
+        Section {
+          TimelineView(.periodic(from: .now, by: 60)) { time in
+            Week(date: time.date, journal: journal, workouts: $workouts) { editingSchedule = true }
           }
           .contextMenu { scheduleAction }
           .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
-        }
-        if journal.active != nil || !journal.routines.isEmpty {
-          Section {
-            TimelineView(.periodic(from: .now, by: 60)) { time in
-              let next = journal.scheduledWorkout(from: time.date, sessions: workouts)
-              if let featured = journal.active ?? next?.workout ?? fallback {
-                ScheduleCard(content: feature(featured, scheduled: next?.date)) {
-                  editingSchedule = true
-                }
-              }
-            }
-            .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
-          }
-        }
+        }.listSectionMargins(.horizontal, 20)
         Section {
           ForEach(journal.routines) { routine in
             Button { draft = routine } label: {
               HStack(spacing: 14) {
-                Image(systemName: routine.displayIcon).resizable().scaledToFit()
-                  .frame(width: 32, height: 24)
-                  .foregroundStyle(Color.ember).accessibilityHidden(true)
+                if !typeSize.isAccessibilitySize {
+                  Image(systemName: routine.displayIcon).font(.title3.weight(.medium))
+                    .frame(width: 42, height: 42)
+                    .background(Color.ember.opacity(0.1), in: .rect(cornerRadius: 13))
+                    .foregroundStyle(Color.ember).accessibilityHidden(true)
+                    .opacity(revealedRoutine == routine.id ? 0 : 1)
+                }
                 VStack(alignment: .leading, spacing: 3) {
                   Text(routine.name).font(.headline).foregroundStyle(.primary)
-                  Text(summary(routine)).font(.subheadline).foregroundStyle(.secondary)
+                  Text(summary(routine, stacked: typeSize.isAccessibilitySize))
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
+                .offset(x: revealedRoutine == routine.id ? (typeSize.isAccessibilitySize ? 82 : 14) : 0)
                 Spacer()
                 Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.tertiary)
+                  .opacity(revealedRoutine == routine.id ? 0 : 1)
                   .accessibilityHidden(true)
-              }.padding(.vertical, 4).contentShape(Rectangle())
+              }.padding(.leading, typeSize.isAccessibilitySize ? 0 : 14).contentShape(Rectangle())
             }
             .buttonStyle(RoutineButtonStyle())
+            .listRowSeparator(.hidden)
             .swipeActions(allowsFullSwipe: false) {
               Button("Delete", systemImage: "trash") { deleting = routine }.tint(.red)
+            } onPresentationChanged: { visible in
+              if visible { revealedRoutine = routine.id }
+              else if revealedRoutine == routine.id { revealedRoutine = nil }
             }
             .contextMenu { scheduleAction }
           }
           Button("New Routine", systemImage: "plus") { draft = .routine("", []) }
+            .listRowSeparator(.hidden)
         } header: {
           let header =
             typeSize.isAccessibilitySize
@@ -206,9 +405,66 @@ struct Today: View {
             ).frame(minHeight: 44).contentShape(Rectangle())
           }.textCase(nil).listRowInsets(.horizontal, 4)
         }.listSectionMargins(.horizontal, 20)
+        if journal.rest > 0, alarmAccess == .denied, !dismissedSilentRest,
+          let url = URL(string: UIApplication.openSettingsURLString)
+        {
+          Section {
+            let stacked = typeSize >= .xxLarge
+            let layout = stacked
+              ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+              : AnyLayout(HStackLayout(spacing: 8))
+            layout {
+              Label("Silent rest timers", systemImage: "bell.slash")
+                .font(.subheadline.weight(.medium))
+                .frame(maxWidth: .infinity, alignment: .leading)
+              HStack(spacing: 4) {
+                Link(destination: url) {
+                  Text("Settings").font(.subheadline.bold())
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(Color.ember.opacity(0.12), in: Capsule())
+                    .frame(minHeight: 44)
+                }
+                .accessibilityLabel("Open Settings")
+                .accessibilityHint("Allow alarms so your timer rings when your phone is locked.")
+                if stacked { Spacer() }
+                Button {
+                  dismissedSilentRest = true
+                } label: {
+                  Image(systemName: "xmark").font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary).frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                }.accessibilityLabel("Dismiss reminder")
+              }
+            }.buttonStyle(.borderless)
+              .listRowInsets(.vertical, 4)
+              .listRowInsets(.trailing, 6)
+          }
+        }
       }
-      .listSectionSpacing(18)
+      .modifier(SummitBackground(
+        progress: min(1, CGFloat(workouts.count) / CGFloat(max(1, journal.goal))), compact: compact))
+      .environment(\.colorScheme, .dark)
+      .toolbarColorScheme(.dark, for: .navigationBar)
+      .toolbarColorScheme(.dark, for: .tabBar)
+      .scrollEdgeEffectStyle(.hard, for: .bottom)
+      .scrollIndicators(.hidden, axes: .vertical)
+      .listSectionSpacing(10)
+      .onChange(of: scenePhase) {
+        if scenePhase == .active { alarmAccess = AlarmManager.shared.authorizationState }
+      }
+      .onChange(of: alarmAccess, initial: true) {
+        if alarmAccess == .authorized { dismissedSilentRest = false }
+      }
+      .onChange(of: journal.rest) {
+        if journal.rest == 0 { dismissedSilentRest = false }
+      }
+      .task {
+        for await access in AlarmManager.shared.authorizationUpdates {
+          alarmAccess = access
+        }
+      }
       .contentMargins(.top, 6, for: .scrollContent)
+      .contentMargins(.bottom, 24, for: .scrollContent)
       .sheet(isPresented: $editingSchedule) {
         ScheduleEditor(schedule: journal.schedule ?? [:], routines: journal.routines) {
           store.journal.schedule = $0.isEmpty ? nil : $0
@@ -219,10 +475,10 @@ struct Today: View {
       .navigationSubtitle(Date.now.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
       .toolbar {
         ToolbarItemGroup(placement: .topBarTrailing) {
-          Button("Weekly Schedule", systemImage: "calendar") { editingSchedule = true }
           Button("Settings", systemImage: "gearshape") { settings = true }
-          Button("Empty Workout", systemImage: "plus") { store.start(.routine("Workout", [])) }
-            .disabled(journal.active != nil)
+          if !journal.routines.isEmpty && journal.active == nil {
+            Button("Empty Workout", systemImage: "plus") { store.start(.routine("Workout", [])) }
+          }
         }
       }
       .alert(
@@ -237,7 +493,7 @@ struct Today: View {
       } message: { routine in
         Text("Delete \(routine.name)? Completed workouts will stay in History.")
       }
-      .sheet(isPresented: $settings) { SettingsView() }
+      .fullScreenCover(isPresented: $settings) { SettingsView() }
       .sheet(item: $draft, onDismiss: store.presentPendingWorkout) { RoutineSheet(original: $0) }
       .sheet(isPresented: $importing, onDismiss: store.presentPendingWorkout) { ImportView() }
     }
@@ -247,11 +503,15 @@ struct Today: View {
     Button("Edit Schedule", systemImage: "calendar") { editingSchedule = true }
   }
 
-  func feature(_ featured: Workout, scheduled: Date?) -> some View {
-    VStack(alignment: .leading, spacing: 6) {
+  private func feature(_ featured: Workout?, scheduled: Date?) -> some View {
+    let active = journal.active != nil
+    let action = active ? "Resume" : featured == nil ? "Empty Workout" : "Start Workout"
+    return VStack(spacing: 5) {
       Group {
-        if journal.active != nil {
+        if active {
           Text("In Progress")
+        } else if featured == nil {
+          Text("Get Started")
         } else if let scheduled {
           let format = Calendar.current.isDateInToday(scheduled)
             ? Date.FormatStyle.dateTime.weekday(.wide) : .dateTime.weekday(.abbreviated).month(.abbreviated).day()
@@ -259,39 +519,43 @@ struct Today: View {
         } else {
           Text("Up Next")
         }
-      }.font(.subheadline.bold())
-        .foregroundStyle(Color(red: 1, green: 0.47, blue: 0.23))
-      Text(featured.name).font(.title.bold()).lineLimit(2).minimumScaleFactor(0.75)
-      Text(summary(featured)).font(.subheadline).foregroundStyle(.white.opacity(0.74))
+      }.font(.subheadline.bold()).tracking(0.6).foregroundStyle(Color(red: 1, green: 0.76, blue: 0.54))
+      Text(featured?.name ?? (store.latest == nil ? "First workout" : "New workout"))
+        .font(.system(.largeTitle, design: .rounded, weight: .bold))
+        .lineLimit(typeSize.isAccessibilitySize ? nil : 2).minimumScaleFactor(0.8)
+      Group {
+        if let featured {
+          if active && featured.setCount == 0 {
+            Text("Add your first exercise.")
+          } else if active {
+            if let next = featured.exercises.first(where: { $0.sets.contains { !$0.done } }) {
+              Text("Next · \(next.name)").lineLimit(2)
+            } else {
+              Text("Ready to finish")
+            }
+            let unit = featured.setCount == 1 ? "set" : "sets"
+            Text("\(featured.completedCount) of \(featured.setCount) \(unit) done")
+          } else {
+            Text(summary(featured))
+          }
+        } else {
+          Text("Add exercises as you go, or build a routine below.")
+        }
+      }.font(.subheadline).foregroundStyle(.white.opacity(0.8))
       Button {
-        store.start(featured)
+        store.start(featured ?? .routine("Workout", []))
       } label: {
-        let start = typeSize >= .accessibility2 ? "Start" : "Start Workout"
-        Label(journal.active == nil ? start : "Resume", systemImage: "play.fill")
-          .font(.headline).lineLimit(1).minimumScaleFactor(0.8)
-          .accessibilityLabel(journal.active == nil ? "Start Workout" : "Resume")
+        Label(typeSize >= .accessibility2 && !active ? "Start" : action, systemImage: "play.fill")
+          .font(.headline).lineLimit(1).minimumScaleFactor(0.75)
+          .accessibilityLabel(action)
       }.buttonStyle(.borderedProminent).controlSize(.large).tint(.white).foregroundStyle(.black)
-        .padding(.top, typeSize.isAccessibilitySize ? 2 : 13)
+        .padding(.top, typeSize.isAccessibilitySize ? 2 : 12)
     }
     .foregroundStyle(.white)
-    .padding(.vertical, 18).padding(.leading, 22)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(.trailing, typeSize >= .xLarge ? 22 : 144)
-    .background(alignment: .trailing) {
-      if typeSize < .xLarge {
-        Image(.equipment).resizable().scaledToFit().frame(width: 220, height: 220).offset(
-          x: 62, y: -6
-        )
-        .shadow(color: .black.opacity(0.45), radius: 10, y: 14).accessibilityHidden(true)
-      }
-    }
-    .background(
-      LinearGradient(
-        colors: [
-          Color(red: 0.11, green: 0.085, blue: 0.08), Color(red: 0.32, green: 0.13, blue: 0.08),
-        ], startPoint: .leading, endPoint: .trailing)
-    )
-    .clipShape(.rect(cornerRadius: 26))
+    .multilineTextAlignment(.center)
+    .padding(.horizontal, 12).padding(.bottom, 6)
+    .frame(maxWidth: .infinity)
+    .padding(.top, compact ? 38 : 122)
   }
 }
 
@@ -306,13 +570,23 @@ private struct ScheduleCard<Content: View>: UIViewRepresentable {
   func makeCoordinator() -> Coordinator { Coordinator(edit: edit) }
 
   func makeUIView(context: Context) -> UIView {
-    let view = configuration.makeContentView()
+    let view = UIView()
+    let hosted = configuration.makeContentView()
+    hosted.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(hosted)
+    NSLayoutConstraint.activate([
+      hosted.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      hosted.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      hosted.topAnchor.constraint(equalTo: view.topAnchor),
+      hosted.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+    ])
+    context.coordinator.hosted = hosted
     view.addInteraction(UIContextMenuInteraction(delegate: context.coordinator))
     return view
   }
 
   func updateUIView(_ view: UIView, context: Context) {
-    (view as? UIContentView)?.configuration = configuration
+    context.coordinator.hosted?.configuration = configuration
     context.coordinator.edit = edit
   }
 
@@ -326,6 +600,7 @@ private struct ScheduleCard<Content: View>: UIViewRepresentable {
   }
 
   final class Coordinator: NSObject, UIContextMenuInteractionDelegate {
+    weak var hosted: (UIView & UIContentView)?
     var edit: () -> Void
 
     init(edit: @escaping () -> Void) { self.edit = edit }
@@ -442,10 +717,12 @@ private struct ScheduleEditor: View {
   }
 }
 
-func summary(_ workout: Workout) -> String {
+func summary(_ workout: Workout, stacked: Bool = false) -> String {
   let n = workout.exercises.count
-  let sets = workout.exercises.reduce(0) { $0 + $1.sets.count }
-  return "\(n) \(n == 1 ? "exercise" : "exercises") · \(sets) \(sets == 1 ? "set" : "sets")"
+  let sets = workout.setCount
+  let exercises = "\(n) \(n == 1 ? "exercise" : "exercises")"
+  let count = "\(sets) \(sets == 1 ? "set" : "sets")"
+  return exercises + (stacked ? "\n" : " · ") + count
 }
 
 struct Week: View {
@@ -455,21 +732,28 @@ struct Week: View {
   let journal: Journal
   @Environment(Store.self) var store
   @Binding var workouts: [SessionRow]
+  let editSchedule: () -> Void
   var body: some View {
     let calendar = Calendar.current
     let start = calendar.dateInterval(of: .weekOfYear, for: date)?.start ?? date
-    VStack(spacing: 15) {
-      let stacked = typeSize >= .accessibility1
-      let header =
-        stacked
-        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
-        : AnyLayout(HStackLayout())
-      header {
-        Text("Weekly Goal").font(.headline)
-        if !stacked { Spacer() }
-        Text("\(workouts.count) of \(journal.goal) workouts").foregroundStyle(.secondary).font(
-          .subheadline)
-      }.frame(maxWidth: .infinity, alignment: .leading)
+    VStack(spacing: 8) {
+      let stacked = typeSize >= .xxLarge
+      let count = Text("\(workouts.count) of \(journal.goal) workouts")
+        .foregroundStyle(workouts.count >= journal.goal ? Color.ember : .secondary)
+        .font(.subheadline).monospacedDigit()
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 4) {
+          Text("Weekly Goal").font(.headline)
+          Spacer(minLength: 4)
+          if !stacked { count }
+          Button(action: editSchedule) {
+            Image(systemName: "calendar").font(.body.weight(.medium))
+              .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+              .frame(width: 44, height: 44, alignment: .trailing).contentShape(Rectangle())
+          }.buttonStyle(.plain).foregroundStyle(Color.ember).accessibilityLabel("Weekly Schedule")
+        }
+        if stacked { count }
+      }.padding(.horizontal, 4)
       HStack(spacing: 0) {
         ForEach(0..<7) { i in
           let day = calendar.date(byAdding: .day, value: i, to: start) ?? date
@@ -481,15 +765,15 @@ struct Week: View {
             !workouts.contains { $0.name == plan.name && calendar.isDate($0.end, inSameDayAs: day) }
           } ?? false
           VStack(spacing: 7) {
-            Text(day, format: .dateTime.weekday(.narrow)).font(.caption.weight(.medium))
+            Text(day, format: .dateTime.weekday(.narrow)).font(.caption.weight(.semibold)).tracking(0.7)
               .foregroundStyle(.secondary)
             Text(day, format: .dateTime.day()).font(.body.weight(.medium))
               .foregroundStyle(logged ? Color.white : today ? .ember : .primary)
               .lineLimit(1).minimumScaleFactor(0.5)
-              .frame(width: min(diameter, 43), height: min(diameter, 43))
-              .background(logged ? Color.ember : .clear, in: Circle())
+              .padding(3).frame(width: min(diameter, 43), height: min(diameter, 43))
+              .background(logged ? Color(red: 0.76, green: 0.24, blue: 0.04) : today ? Color.ember.opacity(0.1) : .clear, in: Circle())
               .overlay(
-                Circle().stroke(today ? Color.ember : .secondary.opacity(0.16), lineWidth: 2.5))
+                Circle().stroke(today ? Color.ember : .clear, lineWidth: 1.5))
           }.frame(maxWidth: .infinity)
             .overlay(alignment: .bottom) {
               if pending {
@@ -503,7 +787,7 @@ struct Week: View {
             )
         }
       }
-    }.padding(.top, 10).padding(.bottom, 10).padding(.horizontal, 6)
+    }.padding(.bottom, 8)
       .task(id: "\(store.revision)-\(start)") {
         if let week = calendar.dateInterval(of: .weekOfYear, for: date) {
           let sessions = try? await store.perform { try $0.sessions(in: week) }
@@ -514,9 +798,8 @@ struct Week: View {
 }
 
 struct SettingsView: View {
-  @Environment(\.dynamicTypeSize) private var typeSize
+  @AppStorage("followSystemAppearance") private var followSystemAppearance = false
   @State private var alarmAccess = AlarmManager.shared.authorizationState
-  @State private var detent = PresentationDetent.medium
   @AppStorage("haptics") private var haptics = true
   @Environment(Store.self) private var store
   @Environment(\.dismiss) var dismiss
@@ -545,9 +828,14 @@ struct SettingsView: View {
           }
         }
         NavigationLink {
-          CompanionView().onAppear { detent = .large }
+          CompanionView()
         } label: {
           Label("MCP Companion", systemImage: "desktopcomputer")
+        }
+        Section {
+          Toggle("Use System Appearance", isOn: $followSystemAppearance)
+        } footer: {
+          Text("Today keeps its night sky. Other screens use dark mode unless you follow your iPhone’s appearance.")
         }
         SummaryExport()
         HealthSettings()
@@ -557,8 +845,28 @@ struct SettingsView: View {
       }
       .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
         .toolbar { Button("Done") { dismiss() } }
-    }.presentationDetents(
-      typeSize.isAccessibilitySize ? [.large] : [.medium, .large],
-      selection: typeSize.isAccessibilitySize ? .constant(.large) : $detent)
+    }
+  }
+}
+
+struct GoalRing: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  let value: Int
+  let total: Int
+  let size: CGFloat
+
+  var body: some View {
+    let fraction = min(1, CGFloat(value) / CGFloat(max(total, 1)))
+    ZStack {
+      Circle().stroke(Color.ember.opacity(0.18), lineWidth: size * 0.15)
+      Circle().trim(from: 0, to: fraction)
+        .stroke(Color.ember, style: StrokeStyle(lineWidth: size * 0.15, lineCap: .round))
+        .rotationEffect(.degrees(-90))
+      if fraction == 1 {
+        Image(systemName: "checkmark").font(.system(size: size * 0.52, weight: .bold))
+          .foregroundStyle(Color.ember)
+      }
+    }.frame(width: size, height: size).animation(reduceMotion ? nil : .smooth, value: fraction)
+      .accessibilityHidden(true)
   }
 }

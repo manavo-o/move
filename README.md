@@ -4,8 +4,8 @@ Open Move.xcodeproj in Xcode 27.2 and run the Move scheme on an iPhone with iOS 
 
 ## Using Move
 
-- New installs start with an empty journal. Choose **New Routine**, **Import**, or **+** to begin. Updating Move keeps your saved routines, schedule, and history.
-- Start the featured routine or use + for an empty workout. Tap a routine to customize its sets, add exercises, or start it. Swipe left on a routine or history entry, tap Delete, then confirm.
+- New installs start with an empty journal. Tap **Empty Workout** to add exercises as you go, **New Routine** to plan ahead, or **Import** to bring in a routine. Updating Move keeps your saved routines, schedule, and history.
+- Once you have routines, start the featured routine or tap **+** for an empty workout. Tap a routine to customize its sets, add exercises, or start it. Swipe left on a routine or history entry, tap Delete, then confirm.
 - Hold **Up Next**, **In Progress**, **Weekly Goal**, or a routine and choose **Edit Schedule**. Pick a routine for each training day, then save. Dots mark scheduled days. Leave every day on Rest to restore automatic suggestions.
 - In a routine, tap the icon beside the name or choose **••• → Change Icon** for an exercise. Pick a symbol or choose **Reset Icon**, then tap **Save**. Exercise icons apply to that routine and its future workouts.
 - Removing an exercise or deleting its final set asks for confirmation.
@@ -18,6 +18,8 @@ Open Move.xcodeproj in Xcode 27.2 and run the Move scheme on an iPhone with iOS 
 - During a workout, use an exercise’s **••• → Swap Exercise**. Completed sets stay with the original movement. Unchecked sets keep their targets and clear entered weight and results. Use **••• → Revert Exercise** to move unchecked sets back. The saved routine stays unchanged. Search by name or alias to choose a replacement with the same units. The catalog works offline. On supported devices Apple Intelligence can highlight one alternative from the shortlist.
 - In History, open a workout and tap **Edit** to correct its title, weights, reps or seconds, add or remove sets, or add or remove exercises. Save updates Progress and previous results. Cancel discards the draft. Dates and the session ID stay fixed. An older backup with different results for that ID will conflict during import.
 - Completing the last unchecked set ends any running rest timer. Allow alarms so iOS can ring even when your phone is locked. Pause, resume, add 30 seconds or skip from Move or the Live Activity. When the timer rings, choose Stop or Repeat. Without alarm access, a crossed-out bell marks a silent countdown with optional foreground haptics.
+- After finishing, tap **View recap** above the tabs to review the saved sets, duration and volume. The same workout stays available in **History**.
+- Move opens in dark mode. Turn on **Use System Appearance** in Settings to follow your iPhone’s appearance outside Today.
 - Tap the gear to change weekly frequency, display units, rest duration, and workout haptics. The goal counts completed workouts in the local calendar week.
 - Import one line per exercise, such as `Bench Press 3x8 @ 100 lb`. The structured parser works offline. Free-form notes use Foundation Models when available. Review all extracted values before saving.
 - History lets you search across workout and exercise names and repeat a workout. Progress shows best set weight or repetitions per session and primary muscle group totals across all logged workouts.

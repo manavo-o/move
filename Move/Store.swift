@@ -268,6 +268,7 @@ private final class JournalQueue {
   }
 
   private(set) var finishes = 0
+  private(set) var lastFinishedID: UUID?
   @ObservationIgnored private let writer = JournalQueue()
   private(set) var committing = false
   @ObservationIgnored private var changedDuringCommit = false
@@ -375,6 +376,7 @@ private final class JournalQueue {
     do {
       try await commit(snapshot, workout: workout)
       await refresh()
+      lastFinishedID = workout.id
       finishes += 1
     } catch { self.error = error.localizedDescription }
   }

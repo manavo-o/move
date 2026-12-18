@@ -15,7 +15,6 @@
 		19AE721421A5C9325559286A /* WorkoutCSV.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAE8D4DC58F56DA22C8A6D5A /* WorkoutCSV.swift */; };
 		19EDE514ACF87FB347DA1A4D /* HistoryJSON.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34745316B6821E1F30AE8A09 /* HistoryJSON.swift */; };
 		1FF5D320FC29AAA930C6A7CD /* Flow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 052F24FE5ECDE4A679F78683 /* Flow.swift */; };
-		2E55CF46C5D4B6B9A2B1BB0E /* SwipeDeleteRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 962BBA4D8E25FA1F32F22B4B /* SwipeDeleteRow.swift */; };
 		3106DE01B153374920393D54 /* History.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBE57FF72C759F7A6A355C5C /* History.swift */; };
 		355BB4295CBF2C24E8A7705B /* SwapPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = C241592BF02B3E1AA7E6D611 /* SwapPicker.swift */; };
 		5383C3C0FF868DA8A05A6E38 /* JournalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AE7D982A3A36110E39142AC /* JournalTests.swift */; };
@@ -100,7 +99,6 @@
 		85CB77C5265A303F8F529BDB /* CompanionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionView.swift; sourceTree = "<group>"; };
 		8AE7D982A3A36110E39142AC /* JournalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JournalTests.swift; sourceTree = "<group>"; };
 		94A42ADE62403379F22EE076 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
-		962BBA4D8E25FA1F32F22B4B /* SwipeDeleteRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwipeDeleteRow.swift; sourceTree = "<group>"; };
 		9AE50ABA1D27CFAC104C1F08 /* ExerciseIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExerciseIndex.swift; sourceTree = "<group>"; };
 		9F57C66FF232EE7755E90466 /* HistoryImport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryImport.swift; sourceTree = "<group>"; };
 		9FCFF6D5C97F4C4ED585D7B8 /* Editor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Editor.swift; sourceTree = "<group>"; };
@@ -203,7 +201,6 @@
 				21B051A7C969D7A3B3FD39A0 /* Store.swift */,
 				6CF72A544F829CB16B7690A9 /* SummaryExport.swift */,
 				C241592BF02B3E1AA7E6D611 /* SwapPicker.swift */,
-				962BBA4D8E25FA1F32F22B4B /* SwipeDeleteRow.swift */,
 				B4C949CED0708D6B3FBC9579 /* TableColumns.swift */,
 				BAE8D4DC58F56DA22C8A6D5A /* WorkoutCSV.swift */,
 				1F143D2D443369FF96FF6FBE /* WorkoutFeedback.swift */,
@@ -381,7 +378,6 @@
 				DC62DBB05078015B4442A68A /* Store.swift in Sources */,
 				1851382BE1956E948FD02AC1 /* SummaryExport.swift in Sources */,
 				355BB4295CBF2C24E8A7705B /* SwapPicker.swift in Sources */,
-				2E55CF46C5D4B6B9A2B1BB0E /* SwipeDeleteRow.swift in Sources */,
 				6E86520A7B4DA33E6617F258 /* TableColumns.swift in Sources */,
 				19AE721421A5C9325559286A /* WorkoutCSV.swift in Sources */,
 				899EA11C41F8E4922922F80F /* WorkoutFeedback.swift in Sources */,
@@ -512,7 +508,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 12;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -526,7 +522,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
-				MARKETING_VERSION = 1.3.0;
+				MARKETING_VERSION = 1.4.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				OTHER_SWIFT_FLAGS = "$(inherited) -enable-bare-slash-regex";
@@ -609,7 +605,7 @@
 				CLANG_WARN_UNREACHABLE_CODE = YES;
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 12;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -629,7 +625,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
-				MARKETING_VERSION = 1.3.0;
+				MARKETING_VERSION = 1.4.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;

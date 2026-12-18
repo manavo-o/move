@@ -90,7 +90,14 @@ struct SwapPicker: View {
         }
         Section(query.isEmpty ? "Alternatives" : "Search Results") {
           ForEach(names.filter { !query.isEmpty || $0 != suggested }, id: \.self) { choice($0) }
-          if names.isEmpty { Text("No matches. Try another search.").foregroundStyle(.secondary) }
+          if names.isEmpty {
+            if query.isEmpty {
+              ContentUnavailableView("No alternatives", systemImage: "arrow.triangle.2.circlepath",
+                description: Text("Search for another exercise to swap in."))
+            } else {
+              ContentUnavailableView.search(text: query)
+            }
+          }
         }
       }
       .navigationTitle("Swap Exercise").navigationBarTitleDisplayMode(.inline)

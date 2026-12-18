@@ -101,15 +101,18 @@ struct RestTimer: Codable, Equatable {
     return true
   }
 
-  func start(_ seconds: Int, name: String) async {
+  func start(_ seconds: Int, name: String) {
     stop()
     guard seconds > 0 else { return }
     let request = generation
-    if canRequestAlarm, manager.authorizationState == .notDetermined {
-      _ = try? await manager.requestAuthorization()
+    Task {
+      guard request == generation else { return }
+      if canRequestAlarm, manager.authorizationState == .notDetermined {
+        _ = try? await manager.requestAuthorization()
+      }
+      guard request == generation else { return }
+      await schedule(remaining: Double(seconds), duration: Double(seconds), name: name)
     }
-    guard request == generation else { return }
-    await schedule(remaining: Double(seconds), duration: Double(seconds), name: name)
   }
 
   private func schedule(remaining: TimeInterval, duration: TimeInterval, name: String) async {
