@@ -27,7 +27,7 @@ replacement = """    var ends = [UInt](repeating: 0, count: bytes.count + 1)
 """
 Path(sys.argv[1], "WorkoutCSV.swift").write_text(source[:start] + replacement + source[end:])
 PY
-common=(-O -whole-module-optimization -enable-bare-slash-regex Move/{Store,Database,HistoryJSON}.swift "$build/HistoryImport.swift" "$bench/main.swift")
+common=(-O -whole-module-optimization -enable-bare-slash-regex Move/{Catalog,ExerciseIndex,Store,Database,HistoryJSON}.swift "$build/HistoryImport.swift" "$bench/main.swift")
 swiftc "${common[@]}" Move/WorkoutCSV.swift -o "$build/swift"
 swiftc "${common[@]}" "$build/WorkoutCSV.swift" -import-objc-header "$build/scan.h" "$build/libscan.a" -o "$build/rust"
 for variant in swift rust rust swift swift rust rust swift swift rust; do
