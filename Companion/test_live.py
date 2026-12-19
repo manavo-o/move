@@ -1,11 +1,14 @@
 import asyncio
 import base64
+import json
 import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -19,20 +22,164 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def check_replay(code):
     host, port, key = live.parse_code(code)
+    cipher = AESGCM(key)
     with socket.create_connection((host, port), timeout=5) as peer:
+        assert live.receive(peer, 1) == b"\x00"
         challenge = live.receive(peer, 32)
         nonce = os.urandom(12)
-        body = nonce + AESGCM(key).encrypt(nonce, b'{"method":"list_routines"}', b"Move1 request" + challenge)
-        frame = len(body).to_bytes(4) + body
+        ct = cipher.encrypt(nonce, b'{"method":"list_routines"}', b"Move1 request" + challenge + (0).to_bytes(8, "big"))
+        body = nonce + ct
+        frame = len(body).to_bytes(4, "big") + body
         peer.sendall(frame)
-        assert live.receive(peer, 4)
+        size = int.from_bytes(live.receive(peer, 4), "big")
+        reply = live.receive(peer, size)
+        aad = b"Move1 response" + challenge + (0).to_bytes(8, "big") + ct[-16:]
+        assert "routines" in json.loads(cipher.decrypt(reply[:12], reply[12:], aad))
+        peer.sendall(frame)
+        assert peer.recv(1) == b""
     with socket.create_connection((host, port), timeout=5) as peer:
+        assert live.receive(peer, 1) == b"\x00"
         assert live.receive(peer, 32) != challenge
         peer.sendall(frame)
         assert peer.recv(1) == b""
 
 
+def check_busy_and_recovery(code):
+    host, port, _ = live.parse_code(code)
+    held = []
+    try:
+        for _ in range(8):
+            conn = socket.create_connection((host, port), timeout=5)
+            assert live.receive(conn, 1) == b"\x00"
+            assert len(live.receive(conn, 32)) == 32
+            held.append(conn)
+        with socket.create_connection((host, port), timeout=5) as overflow:
+            assert overflow.recv(1) == b"\x01"
+            assert overflow.recv(1) == b""
+    finally:
+        for conn in held:
+            conn.close()
+    time.sleep(0.05)
+    assert "routines" in live.exchange(code, {"method": "list_routines"})
+
+
+def test_keepalive_retry_deadline():
+    key = os.urandom(32)
+    cipher = AESGCM(key)
+    state = {"accepts": 0, "requests": 0, "mode": "normal", "busy_left": 0, "drop_after_recv": False}
+    stop_event = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(32)
+    srv.settimeout(0.1)
+    port = srv.getsockname()[1]
+
+    def handle(conn):
+        with conn:
+            conn.settimeout(3.0)
+            if state["busy_left"] > 0:
+                state["busy_left"] -= 1
+                conn.sendall(b"\x01")
+                return
+            challenge = os.urandom(32)
+            try:
+                conn.sendall(b"\x00" + challenge)
+                seq = 0
+                while True:
+                    hdr = live.receive(conn, 4)
+                    size = int.from_bytes(hdr, "big")
+                    body = live.receive(conn, size)
+                    ct = body[12:]
+                    aad = b"Move1 request" + challenge + seq.to_bytes(8, "big")
+                    req = json.loads(cipher.decrypt(body[:12], ct, aad))
+                    state["requests"] += 1
+                    if state["mode"] == "drop_on_reused" and seq > 0:
+                        return
+                    if state["mode"] == "drop_after_write" and req.get("method") == "create_routine":
+                        return
+                    raw = json.dumps({"ok": req.get("method")}).encode()
+                    rnonce = os.urandom(12)
+                    raad = b"Move1 response" + challenge + seq.to_bytes(8, "big") + ct[-16:]
+                    rbody = rnonce + cipher.encrypt(rnonce, raw, raad)
+                    frame = len(rbody).to_bytes(4, "big") + rbody
+                    if state["mode"] == "trickle":
+                        conn.sendall(frame[:4])
+                        for i in range(4, min(len(frame), 12)):
+                            time.sleep(0.18)
+                            conn.sendall(frame[i : i + 1])
+                        conn.sendall(frame[12:])
+                        return
+                    conn.sendall(frame)
+                    seq += 1
+            except OSError:
+                return
+
+    def loop():
+        while not stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            state["accepts"] += 1
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+    thread = threading.Thread(target=loop, daemon=True)
+    thread.start()
+    code = f"127.0.0.1:{port}:{base64.b64encode(key).decode()}"
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "session"
+            config.write_text(code)
+            live.close_pool()
+            with patch.object(live, "PAIRING", config):
+                for _ in range(10):
+                    assert live.call("training_totals") == {"ok": "training_totals"}
+                assert state["accepts"] == 1 and state["requests"] == 10
+
+                state["mode"] = "drop_on_reused"
+                assert live.call("training_totals") == {"ok": "training_totals"}
+                assert state["accepts"] == 2
+
+                state["mode"] = "normal"
+                assert live.call("training_totals") == {"ok": "training_totals"}
+                before_write_reqs = state["requests"]
+                state["mode"] = "drop_after_write"
+                try:
+                    live.call("create_routine", name="NoRetry", exercises=[])
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("Expected write failure without retry")
+                assert state["requests"] == before_write_reqs + 1
+
+                state["mode"] = "normal"
+                state["busy_left"] = 1
+                live.close_pool()
+                assert live.call("training_totals") == {"ok": "training_totals"}
+
+                state["mode"] = "trickle"
+                live.close_pool()
+                with patch.object(live, "TOTAL_TIMEOUT", 0.35), patch.object(live, "CONNECT_TIMEOUT", 0.35):
+                    t0 = time.monotonic()
+                    try:
+                        live.call("training_totals")
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError("Expected wall-clock timeout")
+                    assert time.monotonic() - t0 < 0.75
+            live.close_pool()
+    finally:
+        stop_event.set()
+        srv.close()
+        thread.join(timeout=1.0)
+
+
 async def test(home):
+    test_keepalive_retry_deadline()
     binary = home / "fixture"
     sources = ["Database", "Store", "Catalog", "ExerciseIndex", "CompanionAPI", "CompanionSession"]
     subprocess.run(["swiftc", *(ROOT / f"Move/{name}.swift" for name in sources),
@@ -41,6 +188,7 @@ async def test(home):
     try:
         code = (await asyncio.wait_for(process.stdout.readline(), 10)).decode().strip()
         check_replay(code)
+        check_busy_and_recovery(code)
         config = home / ".move/session"
         with patch.object(live, "PAIRING", config), patch("getpass.getpass", return_value=code):
             live.pair()
@@ -61,10 +209,17 @@ async def test(home):
             assert len((await client.list_tools()).tools) == 7
             catalog = await client.call_tool("search_catalog", {"query": "rdl"})
             assert catalog.structuredContent["exercises"][0] == "Romanian Deadlift"
+            page0 = await client.call_tool("search_catalog", {"query": "", "offset": 0})
+            page1 = await client.call_tool("search_catalog", {"query": "", "offset": 25})
+            assert len(page0.structuredContent["exercises"]) == 25
+            assert page0.structuredContent["exercises"] != page1.structuredContent["exercises"]
+            assert (await client.call_tool("search_catalog", {"offset": -1})).isError
             totals = await client.call_tool("training_totals", {})
             assert totals.structuredContent == {"exercises": 1, "sets": 1}
             found = await client.call_tool("search_exercises", {"query": "squ"})
             assert found.structuredContent["exercises"][0]["exercise"] == "Squat"
+            paged_ex = await client.call_tool("search_exercises", {"after": "Squat"})
+            assert paged_ex.structuredContent["exercises"] == []
             assert (await client.call_tool("search_exercises", {"offset": -1})).isError
             result = await client.call_tool("list_workouts", {"query": "Squat"})
             assert result.structuredContent, result
@@ -88,6 +243,7 @@ async def test(home):
             assert (await client.call_tool("create_routine", {"name": "Bad", "exercises": [lift]})).isError
             config.unlink()
             assert (await client.call_tool("list_routines", {})).isError
+            assert (await client.call_tool("search_catalog", {"query": "rdl"})).isError
     finally:
         if process.returncode is None:
             process.terminate()

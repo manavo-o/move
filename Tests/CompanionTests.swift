@@ -8,8 +8,8 @@ final class CompanionTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite")) }
     let store = Store(url: url)
     store.start(.routine("Strength", ["Squat"]))
-    let active = store.journal.active?.id
-    let count = store.journal.routines.count
+    let active = store.active?.id
+    let count = store.routines.count
     let request =
       #"{"method":"create_routine","name":"Tuesday","exercises":[{"name":"Bench","sets":3,"kg":20.5,"reps":8}]}"#
     func check(_ text: String, writable: Bool = true, expected: Bool) async throws {
@@ -22,16 +22,81 @@ final class CompanionTests: XCTestCase {
     try await check(request.replacingOccurrences(of: ":3", with: ":51"), expected: true)
     try await check(request.replacingOccurrences(of: "Bench", with: " "), expected: true)
     try await check(#"{"method":"delete"}"#, expected: true)
-    XCTAssertEqual(store.journal.routines.count, count)
+    XCTAssertEqual(store.routines.count, count)
     try await check(request, expected: false)
     try await check(request, expected: true)
-    let saved = Store(url: url).journal
+    let saved = Store(url: url)
     XCTAssertEqual(saved.routines.count, count + 1)
     XCTAssertEqual(saved.active?.id, active)
     let routine = try XCTUnwrap(saved.routines.last)
-    XCTAssertEqual(routine.id, store.journal.routines.last?.id)
+    XCTAssertEqual(routine.id, store.routines.last?.id)
     XCTAssertEqual(routine.exercises.first?.sets.count, 3)
     XCTAssertEqual(routine.exercises.first?.sets.first?.weight, 20.5)
     XCTAssertTrue(routine.completed.isEmpty)
+  }
+
+  @MainActor func testCatalogAndCursorPagination() async throws {
+    let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite")) }
+    let store = Store(url: url)
+    XCTAssertTrue(CompanionAPI.isWriteRequest(Data(#"{"method":"create_routine"}"#.utf8)))
+    XCTAssertFalse(CompanionAPI.isWriteRequest(Data(#"{"method":"list_workouts"}"#.utf8)))
+    XCTAssertFalse(CompanionAPI.isWriteRequest(Data("not-json".utf8)))
+
+    let catalogData = await CompanionAPI.reply(
+      to: Data(#"{"method":"get_catalog"}"#.utf8), store: store, writable: false)
+    let catalogObj = try JSONSerialization.jsonObject(with: catalogData) as? [String: Any]
+    let entries = try XCTUnwrap(catalogObj?["entries"] as? [[String: Any]])
+    XCTAssertEqual(entries.count, ExerciseSearch.index.count)
+
+    let pageData = await CompanionAPI.reply(
+      to: Data(#"{"method":"search_catalog","query":"","offset":0}"#.utf8),
+      store: store, writable: false)
+    let pageObj = try JSONSerialization.jsonObject(with: pageData) as? [String: Any]
+    let page = try XCTUnwrap(pageObj?["exercises"] as? [String])
+    XCTAssertEqual(page, Array(ExerciseSearch.index.prefix(25).map(\.0)))
+
+    let badOffset = await CompanionAPI.reply(
+      to: Data(#"{"method":"search_catalog","offset":-1}"#.utf8),
+      store: store, writable: false)
+    let badObj = try JSONSerialization.jsonObject(with: badOffset) as? [String: Any]
+    XCTAssertNotNil(badObj?["error"])
+
+    let badCursor = await CompanionAPI.reply(
+      to: Data(#"{"method":"list_workouts","after":"\#(UUID().uuidString)"}"#.utf8),
+      store: store, writable: false)
+    let badCursorObj = try JSONSerialization.jsonObject(with: badCursor) as? [String: Any]
+    XCTAssertNotNil(badCursorObj?["error"])
+
+    var first = Workout.routine("Day A", ["Squat", "Bench Press"])
+    first.exercises[0].sets[0].toggleCompletion()
+    first.exercises[1].sets[0].toggleCompletion()
+    first.ended = Date(timeIntervalSince1970: 1_700_000_000)
+    var second = Workout.routine("Day B", ["Deadlift"])
+    second.exercises[0].sets[0].toggleCompletion()
+    second.ended = Date(timeIntervalSince1970: 1_700_000_100)
+    try await store.perform { db in
+      try db.transaction {
+        try db.insert(first)
+        try db.insert(second)
+      }
+    }
+    await store.refresh()
+
+    let exPage = await CompanionAPI.reply(
+      to: Data(#"{"method":"search_exercises","afterName":"Bench Press"}"#.utf8),
+      store: store, writable: false)
+    let exObj = try JSONSerialization.jsonObject(with: exPage) as? [String: Any]
+    let exercises = try XCTUnwrap(exObj?["exercises"] as? [[String: Any]])
+    let names = exercises.compactMap { $0["exercise"] as? String }
+    XCTAssertEqual(names, ["Deadlift", "Squat"])
+
+    let wPage = await CompanionAPI.reply(
+      to: Data(#"{"method":"list_workouts","after":"\#(second.id.uuidString)"}"#.utf8),
+      store: store, writable: false)
+    let wObj = try JSONSerialization.jsonObject(with: wPage) as? [String: Any]
+    let workouts = try XCTUnwrap(wObj?["workouts"] as? [[String: Any]])
+    XCTAssertEqual(workouts.count, 1)
+    XCTAssertEqual(workouts.first?["id"] as? String, first.id.uuidString)
   }
 }
