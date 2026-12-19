@@ -73,25 +73,13 @@ private struct RestDisplayTime: View {
   let display: RestDisplay
   var trailing = false
 
-  private func sizingTemplate(for interval: ClosedRange<Date>) -> String {
-    let duration = interval.upperBound.timeIntervalSince(interval.lowerBound)
-    if duration >= 3600 { return "8:88:88" }
-    if duration >= 600 { return "88:88" }
-    return "8:88"
-  }
-
   var body: some View {
     Group {
       switch display {
       case .running(let countdown):
         if countdown.fireDate > countdown.startDate {
-          Text(sizingTemplate(for: countdown.startDate...countdown.fireDate))
-            .hidden()
-            .accessibilityHidden(true)
-            .overlay(alignment: trailing ? .trailing : .leading) {
-              Text(timerInterval: countdown.startDate...countdown.fireDate, countsDown: true)
-                .multilineTextAlignment(trailing ? .trailing : .leading)
-            }
+          Text(timerInterval: countdown.startDate...countdown.fireDate, countsDown: true)
+            .multilineTextAlignment(trailing ? .trailing : .leading)
         } else {
           Text("0:00")
         }
@@ -329,7 +317,7 @@ private struct RestLockScreenView: View {
           RestDisplayTime(display: display, trailing: true)
             .font(.system(.subheadline, design: .rounded, weight: .semibold))
             .foregroundStyle(display.timerColor)
-            .frame(minWidth: 38, maxWidth: 60, alignment: .trailing)
+            .frame(minWidth: 44, maxWidth: 64, alignment: .trailing)
         }
       } minimal: {
         Image(systemName: display.iconName)
