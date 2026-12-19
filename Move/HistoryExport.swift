@@ -26,18 +26,25 @@ final class HistoryExport: Sendable {
       let stream = try FileHandle(forWritingTo: file)
       let encoder = JSONEncoder()
       encoder.dateEncodingStrategy = .iso8601
+      let flushThreshold = 128 * 1024
+      var buffer = Data()
+      buffer.reserveCapacity(flushThreshold)
       var count = 0
       do {
         try database.forEachWorkout { workout in
           do {
             let record = try HistoryRecord.from(workout)
             try record.validate()
-            var data = try encoder.encode(record)
+            let data = try encoder.encode(record)
             guard data.count <= HistoryRecord.byteLimit else {
               throw DatabaseError(errorDescription: "Record exceeds 256 KiB.")
             }
-            data.append(10)
-            try stream.write(contentsOf: data)
+            buffer.append(data)
+            buffer.append(10)
+            if buffer.count >= flushThreshold {
+              try stream.write(contentsOf: buffer)
+              buffer.removeAll(keepingCapacity: true)
+            }
           } catch {
             throw DatabaseError(
               errorDescription: "Couldn’t export “\(workout.name)”. \(error.localizedDescription)")
@@ -45,6 +52,7 @@ final class HistoryExport: Sendable {
           count += 1
           if count.isMultiple(of: 250) { progress(count) }
         }
+        if !buffer.isEmpty { try stream.write(contentsOf: buffer) }
         try stream.close()
       } catch {
         try? stream.close()

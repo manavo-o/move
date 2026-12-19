@@ -1,12 +1,14 @@
 import Foundation
 
-final class HistoryStage: Sendable {
+final class HistoryStage: @unchecked Sendable {
   let folder: URL
   let original: URL
   let databaseURL: URL
   let count: Int
   let duplicates: Int
   let ignored: Int
+  private let readerQueue = DispatchQueue(label: "Move.stageReader", qos: .userInitiated)
+  private var reader: Database?
 
   private init(folder: URL, original: URL, result: HistoryImport, ignored: Int) {
     self.folder = folder
@@ -19,10 +21,42 @@ final class HistoryStage: Sendable {
 
   deinit {
     let temporary = folder
-    Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: temporary) }
+    let db = reader
+    reader = nil
+    readerQueue.async(flags: .barrier) {
+      _ = db
+      try? FileManager.default.removeItem(at: temporary)
+    }
   }
 
-  private static func copySource(_ file: URL, to destination: URL) throws {
+  private func withReader<T>(_ operation: @escaping (Database) throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+      readerQueue.async {
+        let result = Result<T, Error> {
+          let db: Database
+          if let existing = self.reader {
+            db = existing
+          } else {
+            let opened = try Database(self.databaseURL, reader: true)
+            self.reader = opened
+            db = opened
+          }
+          return try operation(db)
+        }
+        continuation.resume(with: result)
+      }
+    }
+  }
+
+  func readPage(after cursor: SessionRow?) async throws -> [SessionRow] {
+    try await withReader { try $0.page(after: cursor) }
+  }
+
+  func readWorkout(id: String) async throws -> Workout? {
+    try await withReader { try $0.workout(id: id) }
+  }
+
+  private static func copyChunked(_ file: URL, to destination: URL) throws {
     let input = try FileHandle(forReadingFrom: file)
     defer { try? input.close() }
     try Data().write(to: destination)
@@ -35,8 +69,22 @@ final class HistoryStage: Sendable {
       try output.close()
     } catch {
       try? output.close()
+      try? FileManager.default.removeItem(at: destination)
       throw error
     }
+  }
+
+  private static func copySource(_ file: URL, to destination: URL) throws {
+    let values = try? file.resourceValues(forKeys: [.isUbiquitousItemKey])
+    if file.isFileURL && values?.isUbiquitousItem != true {
+      do {
+        try FileManager.default.copyItem(at: file, to: destination)
+        return
+      } catch {
+        try? FileManager.default.removeItem(at: destination)
+      }
+    }
+    try copyChunked(file, to: destination)
   }
 
   static func prepare(
@@ -59,7 +107,7 @@ final class HistoryStage: Sendable {
       progress("Checking workouts…")
       let db = try Database(folder.appending(path: "preview.sqlite"))
       let result = try HistoryImport.run(
-        file: input, database: db, defaultPounds: pounds, mapping: mapping
+        file: input, database: db, defaultPounds: pounds, mapping: mapping, freshDatabase: true
       ) {
         progress("Checked \($0) workouts…")
       }
@@ -77,20 +125,20 @@ final class HistoryStage: Sendable {
   func commit(to url: URL, keepOriginal: Bool) throws -> HistoryImport {
     try Task.checkCancellation()
     let target = try Database(url)
-    let archive = Self.archives(for: url).appending(path: UUID().uuidString)
-    do {
-      if keepOriginal {
-        try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
-        try FileManager.default.copyItem(
-          at: original, to: archive.appending(path: original.lastPathComponent))
-      }
-      let skipped = try target.mergePreview(databaseURL) {
-        try HistoryRecord.from($0) == HistoryRecord.from($1)
-      }
-      return HistoryImport(added: count - skipped, skipped: skipped + duplicates)
-    } catch {
-      if keepOriginal { try? FileManager.default.removeItem(at: archive) }
-      throw error
+    let skipped = try target.mergePreview(databaseURL) {
+      try HistoryRecord.from($0) == HistoryRecord.from($1)
     }
+    if keepOriginal && FileManager.default.fileExists(atPath: original.path) {
+      let manager = FileManager.default
+      let archive = Self.archives(for: url).appending(path: UUID().uuidString)
+      do {
+        try manager.createDirectory(at: archive, withIntermediateDirectories: true)
+        try manager.moveItem(at: original, to: archive.appending(path: original.lastPathComponent))
+      } catch {
+        try? manager.removeItem(at: archive)
+        throw error
+      }
+    }
+    return HistoryImport(added: count - skipped, skipped: skipped + duplicates)
   }
 }

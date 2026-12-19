@@ -42,16 +42,44 @@ struct HistoryRecord: Codable, Equatable {
       endedReferenceSeconds: end.timeIntervalSinceReferenceDate)
   }
 
-  func workout() throws -> Workout {
-    func restore(_ date: Date, _ exact: Double?) throws -> Date {
-      guard let exact else { return date }
-      guard floor(exact) == floor(date.timeIntervalSinceReferenceDate) else {
-        throw DatabaseError(errorDescription: "Conflicting workout timestamps.")
-      }
-      return Date(timeIntervalSinceReferenceDate: exact)
+  private func restoredDate(_ date: Date, _ exact: Double?) throws -> Date {
+    guard let exact else { return date }
+    guard floor(exact) == floor(date.timeIntervalSinceReferenceDate) else {
+      throw DatabaseError(errorDescription: "Conflicting workout timestamps.")
     }
-    let started = try restore(self.started, startedReferenceSeconds)
-    let ended = try restore(self.ended, endedReferenceSeconds)
+    return Date(timeIntervalSinceReferenceDate: exact)
+  }
+
+  func matches(_ workout: Workout) throws -> Bool {
+    guard let existingEnd = workout.ended, workout.started <= existingEnd else {
+      throw DatabaseError(errorDescription: "Check the workout start and end times.")
+    }
+    guard id == workout.id, name == workout.name, exercises.count == workout.exercises.count else {
+      return false
+    }
+    let expectedStart = try restoredDate(started, startedReferenceSeconds)
+    let expectedEnd = try restoredDate(ended, endedReferenceSeconds)
+    guard expectedStart == workout.started, expectedEnd == existingEnd else {
+      return false
+    }
+    for (lift, existingLift) in zip(exercises, workout.exercises) {
+      guard lift.name == existingLift.name,
+        lift.historyName == existingLift.historyName,
+        lift.historyStartReferenceSeconds == existingLift.historyStart?.timeIntervalSinceReferenceDate,
+        lift.sets.count == existingLift.sets.count
+      else { return false }
+      for (set, existingSet) in zip(lift.sets, existingLift.sets) {
+        guard set.kg == existingSet.weight, set.reps == existingSet.reps,
+          set.target == existingSet.target
+        else { return false }
+      }
+    }
+    return true
+  }
+
+  func workout() throws -> Workout {
+    let started = try restoredDate(self.started, startedReferenceSeconds)
+    let ended = try restoredDate(self.ended, endedReferenceSeconds)
     try validate()
     guard started <= ended else { throw DatabaseError(errorDescription: "Check workout dates.") }
     return Workout(
@@ -71,7 +99,22 @@ struct HistoryRecord: Codable, Equatable {
 
   func validate() throws {
     func validName(_ value: String) -> Bool {
-      (1...200).contains(value.count)
+      let utf8 = value.utf8
+      if utf8.isEmpty { return false }
+      var hasNonWhitespace = false
+      var hasNonASCII = false
+      for byte in utf8 {
+        if byte < 0x20 || byte == 0x7F { return false }
+        if byte >= 0x80 {
+          hasNonASCII = true
+        } else if byte > 0x20 {
+          hasNonWhitespace = true
+        }
+      }
+      if !hasNonASCII {
+        return hasNonWhitespace && utf8.count <= 200
+      }
+      return (1...200).contains(value.count)
         && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         && value.rangeOfCharacter(from: .controlCharacters) == nil
     }
@@ -92,14 +135,30 @@ struct HistoryImport {
   var added = 0
   var skipped = 0
 
-  mutating func merge(_ workout: Workout, into database: Database, progress: (Int) -> Void) throws {
-    if let existing = try database.workout(id: workout.id.uuidString) {
-      guard try HistoryRecord.from(existing) == HistoryRecord.from(workout) else {
+  mutating func merge(
+    _ record: HistoryRecord, into database: Database, seen: inout Set<UUID>?,
+    progress: (Int) -> Void
+  ) throws {
+    if seen != nil {
+      if seen!.insert(record.id).inserted {
+        try database.insert(record.workout())
+        added += 1
+      } else if let existing = try database.workout(id: record.id.uuidString) {
+        guard try record.matches(existing) else {
+          throw DatabaseError(errorDescription: "A different workout already uses this ID.")
+        }
+        skipped += 1
+      } else {
+        try database.insert(record.workout())
+        added += 1
+      }
+    } else if let existing = try database.workout(id: record.id.uuidString) {
+      guard try record.matches(existing) else {
         throw DatabaseError(errorDescription: "A different workout already uses this ID.")
       }
       skipped += 1
     } else {
-      try database.insert(workout)
+      try database.insert(record.workout())
       added += 1
     }
     if (added + skipped).isMultiple(of: 250) {
@@ -109,13 +168,14 @@ struct HistoryImport {
 
   static func run(
     file: URL, database: Database, defaultPounds: Bool = false, mapping: [String]? = nil,
-    progress: (Int) -> Void = { _ in }
+    freshDatabase: Bool = false, progress: (Int) -> Void = { _ in }
   ) throws -> Self {
     let stream = try FileHandle(forReadingFrom: file)
     defer { try? stream.close() }
     var json = HistoryJSON()
     var isJSON = false
     var result = Self()
+    var seen: Set<UUID>? = freshDatabase ? Set<UUID>() : nil
     var line = Data()
     var number = 0
     var scanned = 0
@@ -123,12 +183,15 @@ struct HistoryImport {
     var csv: WorkoutCSV?
     var detected = false
     func save(_ record: HistoryRecord) throws {
-      try result.merge(record.workout(), into: database, progress: progress)
+      try result.merge(record, into: database, seen: &seen, progress: progress)
     }
     func consume(atEOF: Bool = false) throws {
-      try Task.checkCancellation()
+      if number & 255 == 0 { try Task.checkCancellation() }
       if csv != nil && !atEOF {
-        for byte in line.dropFirst(scanned) where byte == 34 { quoted.toggle() }
+        line.withUnsafeBytes { raw in
+          guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+          for i in scanned..<raw.count where base[i] == 34 { quoted.toggle() }
+        }
         if quoted {
           line.append(10)
           scanned = line.count
@@ -138,19 +201,32 @@ struct HistoryImport {
       number += 1
       scanned = 0
       defer { line.removeAll(keepingCapacity: true) }
+      if detected {
+        var allASCIIWhitespace = true
+        line.withUnsafeBytes { raw in
+          guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+          for i in 0..<raw.count {
+            let b = base[i]
+            if b != 9 && b != 13 && b != 32 {
+              allASCIIWhitespace = false
+              break
+            }
+          }
+        }
+        if allASCIIWhitespace { return }
+        let session = try line.withUnsafeBytes { raw in
+          try csv?.append(utf8: raw.bindMemory(to: UInt8.self))
+        }
+        if let session { try save(session) }
+        return
+      }
       guard let text = String(data: line, encoding: .utf8) else {
         throw DatabaseError(errorDescription: "Use UTF-8 text.")
       }
       let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmed.isEmpty else { return }
-      if !detected {
-        detected = true
-        csv = try WorkoutCSV(header: trimmed, defaultPounds: defaultPounds, mapping: mapping)
-        return
-      }
-      if let session = try csv?.append(text.trimmingCharacters(in: .newlines)) {
-        try save(session)
-      }
+      detected = true
+      csv = try WorkoutCSV(header: trimmed, defaultPounds: defaultPounds, mapping: mapping)
     }
     do {
       try database.transaction {
@@ -171,20 +247,31 @@ struct HistoryImport {
             try autoreleasepool { try json.read(chunk, pounds: defaultPounds, save: save) }
             continue
           }
-          var start = chunk.startIndex
-          for end in chunk.indices where chunk[end] == 10 {
-            line.append(chunk[start..<end])
-            guard line.count <= HistoryRecord.byteLimit else {
-              number += 1
-              throw DatabaseError(errorDescription: "Record exceeds 256 KiB.")
+          try autoreleasepool {
+            try chunk.withUnsafeBytes { raw in
+              guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+              var pos = 0
+              let total = raw.count
+              while pos < total {
+                guard let offset = memchr(base + pos, 10, total - pos) else {
+                  let remaining = total - pos
+                  line.append(base + pos, count: remaining)
+                  guard line.count <= HistoryRecord.byteLimit else {
+                    number += 1
+                    throw DatabaseError(errorDescription: "Record exceeds 256 KiB.")
+                  }
+                  break
+                }
+                let end = base.distance(to: offset.assumingMemoryBound(to: UInt8.self))
+                if end > pos { line.append(base + pos, count: end - pos) }
+                guard line.count <= HistoryRecord.byteLimit else {
+                  number += 1
+                  throw DatabaseError(errorDescription: "Record exceeds 256 KiB.")
+                }
+                try consume()
+                pos = end + 1
+              }
             }
-            try autoreleasepool { try consume() }
-            start = end + 1
-          }
-          line.append(chunk[start...])
-          guard line.count <= HistoryRecord.byteLimit else {
-            number += 1
-            throw DatabaseError(errorDescription: "Record exceeds 256 KiB.")
           }
         }
         if !line.isEmpty { try consume(atEOF: true) }
@@ -275,9 +362,9 @@ struct HistoryImporter: View {
               Text("Pounds").tag(true)
             }
             Button("Choose History File", systemImage: "doc") { choosing = true }
-              .disabled(store.database == nil || store.journal.active != nil)
+              .disabled(store.database == nil || store.active != nil)
           } footer: {
-            if store.journal.active != nil {
+            if store.active != nil {
               Text("Finish or discard your active workout before importing history.")
             } else if mode == .custom {
               Text(
@@ -340,7 +427,7 @@ struct HistoryImporter: View {
         }
       }.value
     }
-    .onAppear { pounds = store.journal.pounds }
+    .onAppear { pounds = store.pounds }
     .interactiveDismissDisabled(job != nil)
   }
 
@@ -409,12 +496,9 @@ private struct ImportReview: View {
       if !message.isEmpty { Text(message) }
       ForEach(rows) { row in
         Button {
-          let url = stage.databaseURL
           Task {
             do {
-              selected = try await Task.detached {
-                try Database(url, reader: true).workout(id: row.id)
-              }.value
+              selected = try await stage.readWorkout(id: row.id)
             } catch { message = error.localizedDescription }
           }
         } label: {
@@ -447,14 +531,11 @@ private struct ImportReview: View {
     .task(id: cursors.count) {
       rows = []
       let cursor = cursors.last
-      let url = stage.databaseURL
       do {
-        let page = try await Task.detached {
-          try Database(url, reader: true).page(after: cursor)
-        }.value
+        let page = try await stage.readPage(after: cursor)
         guard !Task.isCancelled else { return }
         rows = page
-      } catch { message = error.localizedDescription }
+      } catch is CancellationError {} catch { message = error.localizedDescription }
     }
   }
 }

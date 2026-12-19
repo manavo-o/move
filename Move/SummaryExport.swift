@@ -27,15 +27,13 @@ struct SummaryExport: View {
   var body: some View {
     Section {
       Button("Export Exercise Summary", systemImage: "square.and.arrow.up") {
-        guard let url = store.database?.url else { return }
         busy = true
         Task {
           defer { busy = false }
           do {
-            let data = try await Task.detached {
-              let records = try Database(url, reader: true).summary()
-              return try JSONEncoder().encode(records)
-            }.value
+            let data = try await store.read {
+              try JSONEncoder().encode($0.summary())
+            }
             document = SummaryDocument(data: data)
             exporting = true
           } catch { self.error = error.localizedDescription }
