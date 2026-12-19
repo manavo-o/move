@@ -71,19 +71,37 @@ private extension Color {
 
 private struct RestDisplayTime: View {
   let display: RestDisplay
+  var trailing = false
+
+  private func sizingTemplate(for interval: ClosedRange<Date>) -> String {
+    let duration = interval.upperBound.timeIntervalSince(interval.lowerBound)
+    if duration >= 3600 { return "8:88:88" }
+    if duration >= 600 { return "88:88" }
+    return "8:88"
+  }
 
   var body: some View {
     Group {
       switch display {
       case .running(let countdown):
         if countdown.fireDate > countdown.startDate {
-          Text(timerInterval: countdown.startDate...countdown.fireDate, countsDown: true)
+          Text(sizingTemplate(for: countdown.startDate...countdown.fireDate))
+            .hidden()
+            .accessibilityHidden(true)
+            .overlay(alignment: trailing ? .trailing : .leading) {
+              Text(timerInterval: countdown.startDate...countdown.fireDate, countsDown: true)
+                .multilineTextAlignment(trailing ? .trailing : .leading)
+            }
         } else {
           Text("0:00")
         }
       case .paused(let paused):
         let remaining = max(0, paused.totalCountdownDuration - paused.previouslyElapsedDuration)
-        Text(Duration.seconds(remaining.rounded(.up)), format: .time(pattern: .minuteSecond))
+        if remaining >= 3600 {
+          Text(Duration.seconds(remaining.rounded(.up)), format: .time(pattern: .hourMinuteSecond))
+        } else {
+          Text(Duration.seconds(remaining.rounded(.up)), format: .time(pattern: .minuteSecond))
+        }
       case .ringing:
         Text("0:00")
       }
@@ -109,6 +127,7 @@ private struct RestProgressBar: View {
         }
         .progressViewStyle(.linear)
         .tint(Color.restEmber)
+        .frame(height: 4)
         .clipShape(Capsule())
       } else {
         Capsule().fill(Color.white.opacity(0.14)).frame(height: 4)
@@ -121,6 +140,7 @@ private struct RestProgressBar: View {
       ProgressView(value: fraction)
         .progressViewStyle(.linear)
         .tint(.white.opacity(0.45))
+        .frame(height: 4)
         .clipShape(Capsule())
     case .ringing:
       Capsule().fill(Color.white.opacity(0.14)).frame(height: 4)
@@ -138,10 +158,13 @@ private struct RestControls: View {
         Button(intent: ControlRest(.skip, id: alarmID)) {
           Label("Done", systemImage: "checkmark")
             .font(.subheadline.weight(.bold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(.black)
             .padding(.horizontal, 20)
-            .frame(minHeight: 44)
+            .frame(height: 44)
             .background(Color.restEmber, in: Capsule())
+            .contentShape(Capsule())
         }
       } else {
         Button(intent: ControlRest(.toggle, id: alarmID)) {
@@ -150,16 +173,20 @@ private struct RestControls: View {
             .foregroundStyle(display.accentColor)
             .frame(width: 44, height: 44)
             .background(display.accentColor.opacity(0.24), in: Circle())
+            .contentShape(Circle())
         }
         .accessibilityLabel(display.isPaused ? "Resume" : "Pause")
         if !display.isPaused {
           Button(intent: ControlRest(.extend, id: alarmID)) {
             Text("+30s")
               .font(.subheadline.weight(.semibold))
+              .lineLimit(1)
+              .fixedSize(horizontal: true, vertical: false)
               .foregroundStyle(.white)
               .padding(.horizontal, 15)
-              .frame(minHeight: 44)
+              .frame(height: 44)
               .background(Color(white: 0.18), in: Capsule())
+              .contentShape(Capsule())
           }
           .accessibilityLabel("Add 30 seconds")
         }
@@ -169,10 +196,12 @@ private struct RestControls: View {
             .foregroundStyle(.white.opacity(0.9))
             .frame(width: 44, height: 44)
             .background(Color(white: 0.18), in: Circle())
+            .contentShape(Circle())
         }
         .accessibilityLabel("Skip")
       }
     }
+    .fixedSize(horizontal: true, vertical: false)
     .buttonStyle(.plain)
   }
 }
@@ -198,21 +227,27 @@ private struct RestLockScreenView: View {
         Text(display.statusLabel)
           .font(.caption2.weight(.bold))
           .tracking(0.8)
+          .lineLimit(1)
+          .fixedSize(horizontal: true, vertical: false)
+          .layoutPriority(1)
           .foregroundStyle(display.isRinging ? Color.restEmber : .white.opacity(0.55))
       }
       if typeSize.isAccessibilitySize {
-        VStack(alignment: .leading, spacing: 10) {
-          RestDisplayTime(display: display)
-            .font(.system(.largeTitle, design: .rounded, weight: .semibold))
-            .foregroundStyle(display.timerColor)
+        HStack(alignment: .center, spacing: 10) {
           RestControls(alarmID: alarmID, display: display)
+            .layoutPriority(1)
+          Spacer(minLength: 6)
+          RestDisplayTime(display: display, trailing: true)
+            .font(.system(.title, design: .rounded, weight: .semibold))
+            .foregroundStyle(display.timerColor)
+            .multilineTextAlignment(.trailing)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
       } else {
         HStack(alignment: .center, spacing: 12) {
           RestControls(alarmID: alarmID, display: display)
+            .layoutPriority(1)
           Spacer(minLength: 8)
-          RestDisplayTime(display: display)
+          RestDisplayTime(display: display, trailing: true)
             .font(.system(.largeTitle, design: .rounded, weight: .semibold))
             .foregroundStyle(display.timerColor)
             .multilineTextAlignment(.trailing)
@@ -221,7 +256,8 @@ private struct RestLockScreenView: View {
       RestProgressBar(display: display)
     }
     .padding(.horizontal, 18)
-    .padding(.vertical, 16)
+    .padding(.vertical, 14)
+    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
     .environment(\.colorScheme, .dark)
   }
 }
@@ -254,14 +290,16 @@ private struct RestLockScreenView: View {
               .foregroundStyle(.white)
               .lineLimit(1)
           }
-          .padding(.leading, 8)
+          .padding(.leading, 12)
+          .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
           .environment(\.colorScheme, .dark)
         }
         DynamicIslandExpandedRegion(.trailing) {
-          RestDisplayTime(display: display)
-            .font(.system(.title, design: .rounded, weight: .semibold))
+          RestDisplayTime(display: display, trailing: true)
+            .font(.system(.title2, design: .rounded, weight: .semibold))
             .foregroundStyle(display.timerColor)
-            .padding(.trailing, 8)
+            .padding(.trailing, 12)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             .environment(\.colorScheme, .dark)
         }
         DynamicIslandExpandedRegion(.bottom) {
@@ -269,9 +307,10 @@ private struct RestLockScreenView: View {
             RestControls(alarmID: context.state.alarmID, display: display)
             RestProgressBar(display: display)
           }
-          .padding(.horizontal, 8)
+          .padding(.horizontal, 12)
           .padding(.top, 4)
-          .padding(.bottom, 6)
+          .padding(.bottom, 10)
+          .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
           .environment(\.colorScheme, .dark)
         }
       } compactLeading: {
@@ -282,12 +321,15 @@ private struct RestLockScreenView: View {
         if display.isRinging {
           Text("Done")
             .font(.caption.weight(.bold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
             .foregroundStyle(Color.restEmber)
+            .frame(minWidth: 38, alignment: .trailing)
         } else {
-          RestDisplayTime(display: display)
+          RestDisplayTime(display: display, trailing: true)
             .font(.system(.subheadline, design: .rounded, weight: .semibold))
             .foregroundStyle(display.timerColor)
-            .frame(minWidth: 38, maxWidth: 56, alignment: .trailing)
+            .frame(minWidth: 38, maxWidth: 60, alignment: .trailing)
         }
       } minimal: {
         Image(systemName: display.iconName)
