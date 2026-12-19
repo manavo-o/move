@@ -35,7 +35,7 @@ import SwiftUI
         let seed = !UserDefaults.standard.bool(forKey: "emptyJournal")
           && !FileManager.default.fileExists(atPath: url.appendingPathExtension("sqlite").path)
         let store = Store(url: url)
-        if seed { store.journal.routines = testRoutines }
+        if seed { store.routines = testRoutines }
         return store
       }
     #endif
@@ -49,7 +49,7 @@ import SwiftUI
       } else {
         ProgressView().preferredColorScheme(followSystemAppearance ? nil : .dark).task {
           let opened = await opening.value
-          if opened.journal.active == nil && TimerControl.shared.timer != nil {
+          if opened.active == nil && TimerControl.shared.timer != nil {
             TimerControl.shared.stop()
           }
           store = opened
@@ -74,8 +74,8 @@ private struct JournalView: View {
       Tab("History", systemImage: "calendar") { History() }
       Tab("Progress", systemImage: "chart.xyaxis.line") { Progress() }
     }
-    .tabViewBottomAccessory(isEnabled: (store.journal.active != nil && !store.presenting) || savedWorkout) {
-      if let workout = store.journal.active {
+    .tabViewBottomAccessory(isEnabled: (store.active != nil && !store.presenting) || savedWorkout) {
+      if let workout = store.active {
         Button {
           store.presenting = true
         } label: {
@@ -117,8 +117,8 @@ private struct JournalView: View {
       try? await Task.sleep(for: .seconds(voiceOver ? 20 : 7))
       if !Task.isCancelled { savedWorkout = false }
     }
-    .onChange(of: store.journal.active?.id) {
-      if store.journal.active != nil { savedWorkout = false }
+    .onChange(of: store.active?.id) {
+      if store.active != nil { savedWorkout = false }
     }
     .sheet(isPresented: $showingRecap) {
       if let id = store.lastFinishedID {
@@ -129,7 +129,7 @@ private struct JournalView: View {
       }
     }
     .sheet(isPresented: $model.presenting) {
-      if let session = store.journal.active {
+      if let session = store.active {
         ActiveEditor(session: session)
       }
     }
@@ -147,10 +147,11 @@ private struct JournalView: View {
       if scenePhase == .active {
         health.flush(store)
       } else {
-        let token = UIApplication.shared.beginBackgroundTask()
+        let backgroundTask = BackgroundTaskHandle()
+        backgroundTask.start()
         Task {
           await store.flushActive()
-          UIApplication.shared.endBackgroundTask(token)
+          backgroundTask.end()
         }
       }
     }
@@ -206,14 +207,79 @@ private struct SunPlate: View {
   }
 }
 
-private struct SummitSky: View {
-  let progress: CGFloat
-  let compact: Bool
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+@MainActor private final class BackgroundTaskHandle {
+  private var token: UIBackgroundTaskIdentifier = .invalid
+
+  func start() {
+    token = UIApplication.shared.beginBackgroundTask { [weak self] in
+      MainActor.assumeIsolated { self?.end() }
+    }
+  }
+
+  func end() {
+    guard token != .invalid else { return }
+    let current = token
+    token = .invalid
+    UIApplication.shared.endBackgroundTask(current)
+  }
+}
+
+private struct SummitBackdrop: Equatable {
+  struct Key: Equatable {
+    let width: Int
+    let compact: Bool
+    let scale: CGFloat
+  }
+
+  let key: Key
+  let sky: CGImage
+  let mountains: CGImage
+  let sun: CGImage?
+
+  static func == (lhs: Self, rhs: Self) -> Bool { lhs.key == rhs.key }
+
+  @MainActor static func render(key: Key) -> Self? {
+    let width = CGFloat(key.width)
+    guard width > 0 else { return nil }
+    let height: CGFloat = key.compact ? 228 : 346
+    let horizon = height * 0.61
+    let mountainTop = (height * 0.35).rounded(.down)
+    let mountainHeight = height - mountainTop
+
+    let skyRenderer = ImageRenderer(
+      content: SummitSkyLayer(width: width, height: height, horizon: horizon))
+    skyRenderer.scale = key.scale
+    skyRenderer.isOpaque = true
+
+    let mountainRenderer = ImageRenderer(
+      content: SummitMountainLayer(
+        width: width, fullHeight: height, top: mountainTop, height: mountainHeight, horizon: horizon
+      ))
+    mountainRenderer.scale = key.scale
+    mountainRenderer.isOpaque = false
+
+    guard let sky = skyRenderer.cgImage, let mountains = mountainRenderer.cgImage else {
+      return nil
+    }
+
+    var sun: CGImage?
+    if !key.compact {
+      let sunRenderer = ImageRenderer(content: SunPlate().frame(width: 76, height: 76).padding(40))
+      sunRenderer.scale = key.scale
+      sunRenderer.isOpaque = false
+      sun = sunRenderer.cgImage
+    }
+
+    return Self(key: key, sky: sky, mountains: mountains, sun: sun)
+  }
+}
+
+private struct SummitSkyLayer: View {
+  let width: CGFloat
+  let height: CGFloat
+  let horizon: CGFloat
 
   var body: some View {
-    let height: CGFloat = compact ? 228 : 346
-    let horizon = height * 0.61
     ZStack(alignment: .top) {
       LinearGradient(stops: [
         .init(color: Color(red: 0.03, green: 0.037, blue: 0.08), location: 0),
@@ -233,28 +299,39 @@ private struct SummitSky: View {
           context.fill(Path(ellipseIn: star), with: .color(.white.opacity(0.45)))
         }
       }
-      if !compact {
-        ZStack {
-          Circle().stroke(.white.opacity(progress > 0 ? 0.35 : 0), lineWidth: 1)
-          Circle().trim(from: 0, to: progress)
-            .stroke(.white, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-            .rotationEffect(.degrees(-90))
-            .animation(reduceMotion ? nil : .smooth(duration: 0.65), value: progress)
-          SunPlate().padding(8)
-        }.frame(width: 92, height: 92).offset(y: horizon - 75)
-      }
+    }.frame(width: width, height: height)
+  }
+}
+
+private struct SummitMountainLayer: View {
+  let width: CGFloat
+  let fullHeight: CGFloat
+  let top: CGFloat
+  let height: CGFloat
+  let horizon: CGFloat
+
+  private static let ridges: [[CGFloat]] = [
+    [0.43,0.51,0.48,0.57,0.53,0.63,0.68,0.63,0.56,0.59,0.48,0.4,0.45],
+    [0.52,0.44,0.57,0.61,0.66,0.69,0.73,0.67,0.63,0.54,0.6,0.54,0.52],
+    [0.49,0.59,0.62,0.69,0.71,0.76,0.77,0.74,0.7,0.65,0.56,0.48,0.39],
+    [0.42,0.53,0.65,0.71,0.78,0.82,0.84,0.79,0.76,0.71,0.67,0.65,0.55],
+    [0.64,0.69,0.76,0.79,0.84,0.89,0.87,0.83,0.8,0.74,0.7,0.61,0.52]
+  ]
+
+  private static let colors = [
+    Color(red: 0.69, green: 0.29, blue: 0.22),
+    Color(red: 0.43, green: 0.19, blue: 0.21),
+    Color(red: 0.23, green: 0.11, blue: 0.16),
+    Color(red: 0.105, green: 0.066, blue: 0.105),
+    Color.black,
+  ]
+
+  var body: some View {
+    let startFade = (fullHeight * 0.63 - top) / height
+    let endFade = (fullHeight * 0.91 - top) / height
+    ZStack(alignment: .top) {
       Canvas { context, size in
-        let ridges: [[CGFloat]] = [
-          [0.43,0.51,0.48,0.57,0.53,0.63,0.68,0.63,0.56,0.59,0.48,0.4,0.45],
-          [0.52,0.44,0.57,0.61,0.66,0.69,0.73,0.67,0.63,0.54,0.6,0.54,0.52],
-          [0.49,0.59,0.62,0.69,0.71,0.76,0.77,0.74,0.7,0.65,0.56,0.48,0.39],
-          [0.42,0.53,0.65,0.71,0.78,0.82,0.84,0.79,0.76,0.71,0.67,0.65,0.55],
-          [0.64,0.69,0.76,0.79,0.84,0.89,0.87,0.83,0.8,0.74,0.7,0.61,0.52]
-        ]
-        let colors = [Color(red: 0.69, green: 0.29, blue: 0.22),
-          Color(red: 0.43, green: 0.19, blue: 0.21), Color(red: 0.23, green: 0.11, blue: 0.16),
-          Color(red: 0.105, green: 0.066, blue: 0.105), Color.black]
-        for (layer, ridge) in ridges.enumerated() {
+        for (layer, ridge) in Self.ridges.enumerated() {
           var path = Path()
           path.move(to: CGPoint(x: 0, y: size.height))
           for sample in 0...360 {
@@ -263,35 +340,109 @@ private struct SummitSky: View {
             let level = ridge[i] + (ridge[i + 1] - ridge[i]) * (position - CGFloat(i))
             let phase = CGFloat(sample + layer * 41)
             let noise = sin(phase * 0.29) * 1.7 + sin(phase * 0.83) + sin(phase * 2.31) * 0.72
-            path.addLine(to: CGPoint(x: size.width * position / 12, y: size.height * level + noise))
+            path.addLine(
+              to: CGPoint(x: size.width * position / 12, y: fullHeight * level + noise - top))
           }
           path.addLine(to: CGPoint(x: size.width, y: size.height))
           path.closeSubpath()
-          context.fill(path, with: .linearGradient(Gradient(colors: [colors[layer], .black]),
-            startPoint: CGPoint(x: 0, y: horizon), endPoint: CGPoint(x: 0, y: size.height)))
+          context.fill(
+            path,
+            with: .linearGradient(
+              Gradient(colors: [Self.colors[layer], .black]),
+              startPoint: CGPoint(x: 0, y: horizon - top),
+              endPoint: CGPoint(x: 0, y: size.height)))
         }
       }
-      LinearGradient(colors: [.clear, .black], startPoint: UnitPoint(x: 0.5, y: 0.63),
-        endPoint: UnitPoint(x: 0.5, y: 0.91))
+      LinearGradient(
+        colors: [.clear, .black],
+        startPoint: UnitPoint(x: 0.5, y: startFade),
+        endPoint: UnitPoint(x: 0.5, y: endFade))
+    }.frame(width: width, height: height)
+  }
+}
+
+private struct SummitSky: View, Equatable {
+  let progress: CGFloat
+  let compact: Bool
+  let backdrop: SummitBackdrop?
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.progress == rhs.progress && lhs.compact == rhs.compact && lhs.backdrop == rhs.backdrop
+  }
+
+  var body: some View {
+    let height: CGFloat = compact ? 228 : 346
+    let horizon = height * 0.61
+    let mountainTop = (height * 0.35).rounded(.down)
+    ZStack(alignment: .top) {
+      if let backdrop, backdrop.key.compact == compact {
+        Image(decorative: backdrop.sky, scale: backdrop.key.scale)
+        if !compact {
+          ZStack {
+            Circle().stroke(.white.opacity(progress > 0 ? 0.35 : 0), lineWidth: 1)
+            Circle().trim(from: 0, to: progress)
+              .stroke(.white, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+              .rotationEffect(.degrees(-90))
+              .animation(reduceMotion ? nil : .smooth(duration: 0.65), value: progress)
+          }
+          .frame(width: 92, height: 92)
+          .overlay {
+            if let sun = backdrop.sun {
+              Image(decorative: sun, scale: backdrop.key.scale)
+            }
+          }
+          .offset(y: horizon - 75)
+        }
+        Image(decorative: backdrop.mountains, scale: backdrop.key.scale)
+          .offset(y: mountainTop)
+      }
     }.frame(height: height).accessibilityHidden(true).allowsHitTesting(false)
   }
 }
 
 private struct SummitBackground: ViewModifier {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.displayScale) private var displayScale
   @State private var skyOffset: CGFloat = 0
+  @State private var width = 0
+  @State private var backdrop: SummitBackdrop?
   let progress: CGFloat
   let compact: Bool
 
+  private var key: SummitBackdrop.Key {
+    SummitBackdrop.Key(width: width, compact: compact, scale: displayScale)
+  }
+
+  private func updateBackdrop(for next: SummitBackdrop.Key) {
+    guard next.width > 0, backdrop?.key != next else { return }
+    backdrop = SummitBackdrop.render(key: next)
+  }
+
   func body(content: Content) -> some View {
+    let fade = min(1, max(0, Double(skyOffset) / (compact ? 80 : 175)))
     content
       .scrollContentBackground(.hidden)
       .background {
-        Color.black.overlay(alignment: .top) {
-          SummitSky(progress: progress, compact: compact)
-            .offset(y: reduceMotion ? 0 : -skyOffset * 0.75)
-            .opacity(max(0, 1 - Double(skyOffset) / (compact ? 80 : 175)))
-        }.ignoresSafeArea()
+        Color.black
+          .overlay(alignment: .top) {
+            SummitSky(progress: progress, compact: compact, backdrop: backdrop)
+              .equatable()
+              .offset(y: reduceMotion ? 0 : -skyOffset * 0.75)
+          }
+          .overlay {
+            if fade > 0 {
+              Color.black.opacity(fade).allowsHitTesting(false)
+            }
+          }
+          .onGeometryChange(for: Int.self) { proxy in
+            Int(proxy.size.width.rounded())
+          } action: { _, newWidth in
+            width = newWidth
+            updateBackdrop(for: SummitBackdrop.Key(width: newWidth, compact: compact, scale: displayScale))
+          }
+          .onChange(of: key) { _, next in updateBackdrop(for: next) }
+          .ignoresSafeArea()
       }
       .onScrollGeometryChange(for: CGFloat.self) { geometry in
         min(180, max(0, geometry.contentOffset.y + geometry.contentInsets.top)).rounded()
@@ -317,9 +468,8 @@ struct Today: View {
   @State private var editingSchedule = false
   @State private var draft: Workout?
   @State private var importing = false
-  var journal: Journal { store.journal }
   var fallback: Workout? {
-    let routines = journal.routines
+    let routines = store.routines
     return routines.first { $0.name != store.latest?.name } ?? routines.first
   }
 
@@ -328,8 +478,8 @@ struct Today: View {
       List {
         Section {
           TimelineView(.periodic(from: .now, by: 60)) { time in
-            let next = journal.scheduledWorkout(from: time.date, sessions: workouts)
-            let featured = journal.active ?? next?.workout ?? fallback
+            let next = store.scheduledWorkout(from: time.date, sessions: workouts)
+            let featured = store.active ?? next?.workout ?? fallback
             let state = heroState(featured, scheduled: next?.date)
             ScheduleCard(state: state, allowsMenu: featured != nil) {
               store.start(featured ?? .routine("Workout", []))
@@ -341,13 +491,13 @@ struct Today: View {
         }.listSectionMargins(.horizontal, 20)
         Section {
           TimelineView(.periodic(from: .now, by: 60)) { time in
-            Week(date: time.date, journal: journal, workouts: $workouts) { editingSchedule = true }
+            Week(date: time.date, workouts: $workouts) { editingSchedule = true }
           }
           .contextMenu { scheduleAction }
           .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }.listSectionMargins(.horizontal, 20)
         Section {
-          ForEach(journal.routines) { routine in
+          ForEach(store.routines) { routine in
             Button { draft = routine } label: {
               HStack(spacing: 14) {
                 if !typeSize.isAccessibilitySize {
@@ -409,7 +559,7 @@ struct Today: View {
             ).frame(minHeight: 44).contentShape(Rectangle())
           }.textCase(nil).listRowInsets(.horizontal, 4)
         }.listSectionMargins(.horizontal, 20)
-        if journal.rest > 0, alarmAccess == .denied, !dismissedSilentRest,
+        if store.rest > 0, alarmAccess == .denied, !dismissedSilentRest,
           let url = URL(string: UIApplication.openSettingsURLString)
         {
           Section {
@@ -446,7 +596,7 @@ struct Today: View {
         }
       }
       .modifier(SummitBackground(
-        progress: min(1, CGFloat(workouts.count) / CGFloat(max(1, journal.goal))), compact: compact))
+        progress: min(1, CGFloat(workouts.count) / CGFloat(max(1, store.goal))), compact: compact))
       .environment(\.colorScheme, .dark)
       .toolbarColorScheme(.dark, for: .navigationBar)
       .scrollEdgeEffectHidden(true, for: .bottom)
@@ -464,8 +614,8 @@ struct Today: View {
       .onChange(of: alarmAccess, initial: true) {
         if alarmAccess == .authorized { dismissedSilentRest = false }
       }
-      .onChange(of: journal.rest) {
-        if journal.rest == 0 { dismissedSilentRest = false }
+      .onChange(of: store.rest) {
+        if store.rest == 0 { dismissedSilentRest = false }
       }
       .task {
         for await access in AlarmManager.shared.authorizationUpdates {
@@ -475,8 +625,8 @@ struct Today: View {
       .contentMargins(.top, 6, for: .scrollContent)
       .contentMargins(.bottom, 24, for: .scrollContent)
       .sheet(isPresented: $editingSchedule) {
-        ScheduleEditor(schedule: journal.schedule ?? [:], routines: journal.routines) {
-          store.journal.schedule = $0.isEmpty ? nil : $0
+        ScheduleEditor(schedule: store.schedule ?? [:], routines: store.routines) {
+          store.schedule = $0.isEmpty ? nil : $0
         }
       }
       .toolbarTitleDisplayMode(.inline)
@@ -499,7 +649,7 @@ struct Today: View {
         .sharedBackgroundVisibility(.hidden)
         ToolbarItemGroup(placement: .topBarTrailing) {
           Button("Settings", systemImage: "gearshape") { settings = true }
-          if !journal.routines.isEmpty && (journal.active == nil || store.presenting) {
+          if !store.routines.isEmpty && (store.active == nil || store.presenting) {
             Button("Empty Workout", systemImage: "plus") { store.start(.routine("Workout", [])) }
           }
         }
@@ -510,7 +660,7 @@ struct Today: View {
         presenting: deleting
       ) { routine in
         Button("Delete", role: .destructive) {
-          store.journal.removeRoutine(routine.id)
+          store.removeRoutine(routine.id)
         }
         Button("Cancel", role: .cancel) {}
       } message: { routine in
@@ -537,7 +687,7 @@ struct Today: View {
   }
 
   private func heroState(_ featured: Workout?, scheduled: Date?) -> HeroState {
-    let active = journal.active != nil
+    let active = store.active != nil
     let eyebrow: String
     if active {
       eyebrow = "In Progress"
@@ -826,7 +976,6 @@ struct Week: View {
   @ScaledMetric private var diameter: CGFloat = 37
   @Environment(\.dynamicTypeSize) private var typeSize
   let date: Date
-  let journal: Journal
   @Environment(Store.self) var store
   @Binding var workouts: [SessionRow]
   let editSchedule: () -> Void
@@ -835,8 +984,8 @@ struct Week: View {
     let start = calendar.dateInterval(of: .weekOfYear, for: date)?.start ?? date
     VStack(spacing: 8) {
       let stacked = typeSize >= .xxLarge
-      let count = Text("\(workouts.count) of \(journal.goal) workouts")
-        .foregroundStyle(workouts.count >= journal.goal ? Color.ember : .secondary)
+      let count = Text("\(workouts.count) of \(store.goal) workouts")
+        .foregroundStyle(workouts.count >= store.goal ? Color.ember : .secondary)
         .font(.subheadline).monospacedDigit()
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 4) {
@@ -856,8 +1005,8 @@ struct Week: View {
           let day = calendar.date(byAdding: .day, value: i, to: start) ?? date
           let today = calendar.isDate(day, inSameDayAs: date)
           let logged = workouts.contains { calendar.isDate($0.end, inSameDayAs: day) }
-          let planned = journal.schedule?[calendar.component(.weekday, from: day)]
-          let routine = journal.routines.first { $0.id == planned }
+          let planned = store.schedule?[calendar.component(.weekday, from: day)]
+          let routine = store.routines.first { $0.id == planned }
           let pending = routine.map { plan in
             !workouts.contains { $0.name == plan.name && calendar.isDate($0.end, inSameDayAs: day) }
           } ?? false
@@ -887,7 +1036,7 @@ struct Week: View {
     }.padding(.bottom, 8)
       .task(id: "\(store.revision)-\(start)") {
         if let week = calendar.dateInterval(of: .weekOfYear, for: date) {
-          let sessions = try? await store.perform { try $0.sessions(in: week) }
+          let sessions = try? await store.read { try $0.sessions(in: week) }
           if !Task.isCancelled { workouts = sessions ?? [] }
         }
       }
@@ -911,18 +1060,18 @@ struct SettingsView: View {
         Section("Workout") {
           Toggle("Workout Haptics", isOn: $haptics)
           Stepper(
-            "Weekly Goal: \(store.journal.goal) workouts", value: $model.journal.goal, in: 1...14)
-          Picker("Weight", selection: $model.journal.pounds) {
+            "Weekly Goal: \(store.goal) workouts", value: $model.goal, in: 1...14)
+          Picker("Weight", selection: $model.pounds) {
             Text("Pounds").tag(true)
             Text("Kilograms").tag(false)
           }
-          Picker("Rest Timer", selection: $model.journal.rest) {
+          Picker("Rest Timer", selection: $model.rest) {
             Text("Off").tag(0)
             ForEach([30, 45, 60, 90, 120, 180, 240, 300], id: \.self) {
               Text("\($0) seconds").tag($0)
             }
           }
-          if store.journal.rest > 0, alarmAccess == .denied,
+          if store.rest > 0, alarmAccess == .denied,
             let settings = URL(string: UIApplication.openSettingsURLString)
           {
             Link(destination: settings) {

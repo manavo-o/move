@@ -26,6 +26,7 @@ extension Store {
 struct HistoryEditor: View {
   @Environment(Store.self) private var store
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.dynamicTypeSize) private var typeSize
   @State var draft: Workout
   @State private var error: String?
   @State private var saving = false
@@ -33,15 +34,18 @@ struct HistoryEditor: View {
   let saved: (Workout) -> Void
 
   var body: some View {
+    let stacked = typeSize >= .xxLarge
     NavigationStack {
       Form {
         TextField("Workout name", text: $draft.name)
         ForEach($draft.exercises) { $lift in
+          let timed = lift.timed
           Section {
             ForEach($lift.sets) { $entry in
-              ViewThatFits(in: .horizontal) {
-                HStack(spacing: 16) { fields($entry, timed: lift.timed) }
-                VStack { fields($entry, timed: lift.timed) }
+              if stacked {
+                VStack { fields($entry, timed: timed) }
+              } else {
+                HStack(spacing: 16) { fields($entry, timed: timed) }
               }
             }.onDelete { lift.sets.remove(atOffsets: $0) }
             Button("Add Set", systemImage: "plus") {
@@ -98,8 +102,8 @@ struct HistoryEditor: View {
   }
 
   @ViewBuilder private func fields(_ entry: Binding<Entry>, timed: Bool) -> some View {
-    let scale = store.journal.scale
-    LabeledContent(store.journal.unit) {
+    let scale = store.scale
+    LabeledContent(store.unit) {
       TextField(
         "0",
         value: Binding<Double?>(

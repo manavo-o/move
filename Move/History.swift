@@ -1,43 +1,94 @@
 import Charts
 import SwiftUI
 
+private struct HistoryDisplayRow: Identifiable, Equatable {
+  let row: SessionRow
+  let month: String
+  let day: String
+  let fullDate: String
+  let weekdayDate: String
+  var id: String { row.id }
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.row.id == rhs.row.id && lhs.row.name == rhs.row.name && lhs.row.end == rhs.row.end
+      && lhs.row.exercises == rhs.row.exercises && lhs.row.sets == rhs.row.sets
+      && lhs.fullDate == rhs.fullDate && lhs.weekdayDate == rhs.weekdayDate
+  }
+
+  static func make(_ rows: [SessionRow]) -> [Self] {
+    let calendar = Calendar.current
+    let now = Date.now
+    return rows.map { row in
+      let fullDate = row.end.formatted(date: .abbreviated, time: .shortened)
+      let weekdayDate = calendar.isDate(row.end, equalTo: now, toGranularity: .year)
+        ? row.end.formatted(.dateTime.weekday(.wide).hour().minute())
+        : fullDate
+      return Self(
+        row: row,
+        month: row.end.formatted(.dateTime.month(.abbreviated)),
+        day: row.end.formatted(.dateTime.day()),
+        fullDate: fullDate,
+        weekdayDate: weekdayDate)
+    }
+  }
+}
+
+private struct HistoryRowView: View, Equatable {
+  let item: HistoryDisplayRow
+  let isRevealed: Bool
+  let compactDate: Bool
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.item == rhs.item && lhs.isRevealed == rhs.isRevealed && lhs.compactDate == rhs.compactDate
+  }
+
+  var body: some View {
+    let row = item.row
+    HStack(spacing: 14) {
+      if compactDate {
+        VStack(spacing: 0) {
+          Text(item.month)
+            .textCase(.uppercase).font(.caption2.bold()).foregroundStyle(Color.ember)
+          Text(item.day).font(.system(.title2, design: .rounded, weight: .bold))
+        }.frame(width: 52, height: 56).background(Color.ember.opacity(0.09), in: .rect(cornerRadius: 15))
+          .accessibilityHidden(true)
+          .opacity(isRevealed ? 0 : 1)
+      }
+      VStack(alignment: .leading, spacing: 4) {
+        Text(row.name).font(.headline)
+        Text("\(row.exercises) \(row.exercises == 1 ? "exercise" : "exercises") · \(row.sets) \(row.sets == 1 ? "set" : "sets")")
+          .font(.subheadline).foregroundStyle(.secondary)
+        Text(compactDate ? item.weekdayDate : item.fullDate)
+          .font(.caption).foregroundStyle(.secondary).accessibilityLabel(item.fullDate)
+      }.padding(.leading, isRevealed && compactDate ? 18 : 0)
+    }.padding(.vertical, 4)
+  }
+}
+
 struct History: View {
   @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(Store.self) var store
   @State private var search = ""
   @State private var loading = true
-  @State private var rows = [SessionRow]()
+  @State private var rows = [HistoryDisplayRow]()
+  @State private var loadedTerm = ""
+  @State private var loadedRevision = -1
   @State private var importing = false
   @State private var revealedSession: String?
   @State private var deleting: SessionRow?
   @State private var more = false
   var body: some View {
+    let compactDate = typeSize < .xxLarge
     NavigationStack {
       List {
-        ForEach(rows) { row in
+        ForEach(rows) { item in
+          let row = item.row
           NavigationLink {
             SessionDestination(id: row.id)
           } label: {
-            HStack(spacing: 14) {
-              if typeSize < .xxLarge {
-                VStack(spacing: 0) {
-                  Text(row.end, format: .dateTime.month(.abbreviated))
-                    .textCase(.uppercase).font(.caption2.bold()).foregroundStyle(Color.ember)
-                  Text(row.end, format: .dateTime.day()).font(.system(.title2, design: .rounded, weight: .bold))
-                }.frame(width: 52, height: 56).background(Color.ember.opacity(0.09), in: .rect(cornerRadius: 15))
-                  .accessibilityHidden(true)
-                  .opacity(revealedSession == row.id ? 0 : 1)
-              }
-              VStack(alignment: .leading, spacing: 4) {
-                Text(row.name).font(.headline)
-                Text("\(row.exercises) \(row.exercises == 1 ? "exercise" : "exercises") · \(row.sets) \(row.sets == 1 ? "set" : "sets")")
-                  .font(.subheadline).foregroundStyle(.secondary)
-                let date = row.end.formatted(date: .abbreviated, time: .shortened)
-                Text(typeSize >= .xxLarge || !Calendar.current.isDate(row.end, equalTo: .now, toGranularity: .year)
-                  ? date : row.end.formatted(.dateTime.weekday(.wide).hour().minute()))
-                  .font(.caption).foregroundStyle(.secondary).accessibilityLabel(date)
-              }.padding(.leading, revealedSession == row.id && typeSize < .xxLarge ? 18 : 0)
-            }.padding(.vertical, 4)
+            HistoryRowView(
+              item: item, isRevealed: revealedSession == row.id, compactDate: compactDate
+            ).equatable()
           }
           .swipeActions(allowsFullSwipe: false) {
             Button("Delete", systemImage: "trash") { deleting = row }.tint(.red)
@@ -46,8 +97,8 @@ struct History: View {
             else if revealedSession == row.id { revealedSession = nil }
           }
         }
-        if more {
-          ProgressView().id(rows.last?.id).task { await load(after: rows.last) }
+        if more && loadedTerm == search && loadedRevision == store.revision {
+          ProgressView().id(rows.last?.id).task { await load(after: rows.last?.row, replace: false) }
         }
       }.scrollEdgeEffectHidden(true, for: .bottom)
         .contentMargins(.bottom, 24, for: .scrollContent)
@@ -70,11 +121,11 @@ struct History: View {
           Text("\(row.name) on \(row.end.formatted()) will be removed from History and Progress.")
         }
         .task(id: "\(store.revision)-\(search)") {
-          more = false
-          loading = true
-          rows = []
-          if !search.isEmpty { try? await Task.sleep(for: .milliseconds(180)) }
-          if !Task.isCancelled { await load(after: nil) }
+          if rows.isEmpty { loading = true }
+          if !search.isEmpty && search != loadedTerm {
+            try? await Task.sleep(for: .milliseconds(180))
+          }
+          if !Task.isCancelled { await load(after: nil, replace: true) }
         }
         .overlay {
           if !loading && rows.isEmpty && !search.isEmpty {
@@ -94,24 +145,30 @@ struct History: View {
     }
   }
 
-  private func load(after cursor: SessionRow?) async {
-    guard let url = store.database?.url else { return }
+  private func load(after cursor: SessionRow?, replace: Bool) async {
     let term = search
+    let revision = store.revision
     do {
-      let task = Task.detached(priority: .userInitiated) {
-        try Database(url, reader: true).page(after: cursor, matching: term)
+      let page = try await store.read { try $0.page(after: cursor, matching: term) }
+      guard !Task.isCancelled, term == search, revision == store.revision else { return }
+      if !replace && cursor?.id != rows.last?.row.id { return }
+      let display = HistoryDisplayRow.make(page)
+      if replace {
+        rows = display
+        loadedTerm = term
+        loadedRevision = revision
+      } else {
+        rows.append(contentsOf: display)
       }
-      let page = try await withTaskCancellationHandler {
-        try await task.value
-      } onCancel: {
-        task.cancel()
-      }
-      guard !Task.isCancelled, term == search, cursor?.id == rows.last?.id else { return }
-      rows.append(contentsOf: page)
       more = page.count == 40
       loading = false
-    } catch {
+    } catch is CancellationError { return } catch {
       guard !Task.isCancelled else { return }
+      if replace {
+        rows = []
+        loadedTerm = term
+        loadedRevision = revision
+      }
       more = false
       loading = false
       store.error = error.localizedDescription
@@ -132,10 +189,10 @@ struct SessionDestination: View {
       else if unavailable { ContentUnavailableView("Workout unavailable", systemImage: "calendar") }
       else { ProgressView() }
     }.task(id: id) {
-      let result = try? await store.perform { try $0.workout(id: id) }
+      let result = try? await store.read { try $0.workout(id: id) }
       guard !Task.isCancelled else { return }
-      session = result
-      unavailable = result == nil
+      session = result ?? nil
+      unavailable = session == nil
     }
   }
 }
@@ -166,12 +223,12 @@ struct WorkoutDetail: View {
           }
           let duration = Duration.seconds(workout.duration).formatted(
             .time(pattern: workout.duration >= 3600 ? .hourMinuteSecond : .minuteSecond))
-          let volume = (workout.volume * store.journal.scale).formatted(.number.precision(.fractionLength(0...1)))
+          let volume = (workout.volume * store.scale).formatted(.number.precision(.fractionLength(0...1)))
           let metrics = Group {
             metric("Duration", duration)
             metric("Sets", String(workout.completedCount))
             if workout.volume > 0 {
-              metric("Volume", "\(volume) \(store.journal.unit)")
+              metric("Volume", "\(volume) \(store.unit)")
             } else {
               metric("Exercises", String(workout.exercises.count))
             }
@@ -184,7 +241,7 @@ struct WorkoutDetail: View {
           }
         }.padding(.vertical, 6)
         if allowRepeat {
-          Button("Repeat Workout", systemImage: "arrow.clockwise") { store.start(workout) }.disabled(store.journal.active != nil)
+          Button("Repeat Workout", systemImage: "arrow.clockwise") { store.start(workout) }.disabled(store.active != nil)
         }
       }
       ForEach(workout.exercises) { exercise in
@@ -195,9 +252,9 @@ struct WorkoutDetail: View {
               Spacer(minLength: 10)
               if entry.weight > 0 {
                 Text(
-                  entry.weight * store.journal.scale,
+                  entry.weight * store.scale,
                   format: .number.precision(.fractionLength(0...2)))
-                Text(store.journal.unit + " ×")
+                Text(store.unit + " ×")
               }
               Text("\(entry.reps) " + (exercise.timed ? "sec" : "reps"))
             }.monospacedDigit()
@@ -216,15 +273,75 @@ struct WorkoutDetail: View {
   }
 }
 
+struct ChartMetrics {
+  let baseline: Double
+  let upper: Double
+
+  init(points: [LiftPoint], scale: Double) {
+    var low = Double.infinity
+    var high = -Double.infinity
+    for point in points {
+      let value = point.value * scale
+      if value < low { low = value }
+      if value > high { high = value }
+    }
+    if !low.isFinite {
+      low = 0
+      high = 0
+    }
+    let padding = max(1, (high - low) * 0.15, high * 0.025)
+    baseline = max(0, (low - padding).rounded(.down))
+    upper = (high + padding).rounded(.up)
+  }
+}
+
+func nearestLiftPoint(in points: [LiftPoint], to date: Date) -> LiftPoint? {
+  guard !points.isEmpty else { return nil }
+  var low = 0
+  var high = points.count
+  while low < high {
+    let mid = (low + high) / 2
+    if points[mid].date < date {
+      low = mid + 1
+    } else {
+      high = mid
+    }
+  }
+  if low == 0 { return points[0] }
+  if low == points.count { return points[points.count - 1] }
+  let before = points[low - 1]
+  let after = points[low]
+  return date.timeIntervalSince(before.date) <= after.date.timeIntervalSince(date) ? before : after
+}
+
 struct Progress: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(Store.self) var store
   @State private var selected = ""
   @State private var group = ""
   @State private var days = 0
+  @State private var cachedNames = [String]()
+  @State private var cachedRevision = -1
+  @State private var cachedGroup = ""
+  @State private var cachedGroupRevision = -1
+  @State private var cachedMatches = [String]()
+
+  private func refreshNames() {
+    let sorted = store.totals.keys.sorted()
+    cachedNames = sorted
+    cachedRevision = store.revision
+    refreshMatches(using: sorted)
+  }
+
+  private func refreshMatches(using names: [String]) {
+    cachedGroup = group
+    cachedGroupRevision = store.revision
+    cachedMatches = group.isEmpty ? [] : names.filter { Catalog.exercises[$0] == group }
+  }
+
   var body: some View {
-    let journal = store.journal
-    let names = store.totals.keys.sorted()
+    let names = cachedRevision == store.revision && (!cachedNames.isEmpty || store.totals.isEmpty)
+      ? cachedNames : store.totals.keys.sorted()
     let name = names.contains(selected) ? selected : names.first ?? ""
     NavigationStack {
       ScrollViewReader { proxy in
@@ -241,7 +358,7 @@ struct Progress: View {
                 ForEach(names, id: \.self) { Text($0) }
               }
               .id("exercise")
-              StrengthChart(name: name, journal: journal, days: $days).id(name)
+              StrengthChart(name: name, unit: store.unit, scale: store.scale, days: $days).id(name)
             }
           } header: {
             Text("Strength").font(.title2.bold()).foregroundStyle(Color.primary).textCase(nil)
@@ -250,7 +367,8 @@ struct Progress: View {
             MuscleMap(totals: store.totals, group: $group)
               .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
             if !group.isEmpty {
-              let matches = names.filter { Catalog.exercises[$0] == group }
+              let matches = cachedGroup == group && cachedGroupRevision == store.revision
+                ? cachedMatches : names.filter { Catalog.exercises[$0] == group }
               Text(group).font(.headline).id("groupResults")
               if matches.isEmpty {
                 Text("No sets recorded for \(group.lowercased()).").foregroundStyle(.secondary)
@@ -278,7 +396,9 @@ struct Progress: View {
             )
           }
         }
+        .onChange(of: store.revision, initial: true) { refreshNames() }
         .onChange(of: group) { _, value in
+          refreshMatches(using: names)
           if !value.isEmpty {
             withAnimation(reduceMotion ? nil : .snappy) { proxy.scrollTo("groupResults", anchor: .center) }
           }
@@ -291,27 +411,45 @@ struct Progress: View {
 }
 
 struct StrengthChart: View {
+  @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(Store.self) var store
   let name: String
-  let journal: Journal
+  let unit: String
+  let scale: Double
   @Binding var days: Int
-  @State private var reps: Bool?
+  private let isTimed: Bool
+  @State private var userReps: Bool?
+  @State private var shownReps = false
   @State private var points = [LiftPoint]()
+  @State private var metrics = ChartMetrics(points: [], scale: 1)
   @State private var selection: Date?
   @State private var loading = true
 
+  init(name: String, unit: String, scale: Double, days: Binding<Int>) {
+    self.name = name
+    self.unit = unit
+    self.scale = scale
+    _days = days
+    isTimed = name.localizedCaseInsensitiveContains("plank")
+  }
+
   var body: some View {
-    let useReps = reps ?? false
-    let unit = useReps ? (name.localizedCaseInsensitiveContains("plank") ? "sec" : "reps") : journal.unit
-    let scale = useReps ? 1.0 : journal.scale
+    let metricUnit = shownReps ? (isTimed ? "sec" : "reps") : unit
+    let metricScale = shownReps ? 1.0 : scale
     let current =
-      selection.flatMap { date in
-        points.min { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }
-      } ?? points.last
+      selection.flatMap { nearestLiftPoint(in: points, to: $0) } ?? points.last
     VStack(spacing: 12) {
-      Picker("Metric", selection: Binding(get: { useReps }, set: { reps = $0 })) {
+      Picker(
+        "Metric",
+        selection: Binding(
+          get: { shownReps },
+          set: {
+            shownReps = $0
+            userReps = $0
+          })
+      ) {
         Text("Best weight").tag(false)
-        Text(name.localizedCaseInsensitiveContains("plank") ? "Most seconds" : "Most reps").tag(true)
+        Text(isTimed ? "Most seconds" : "Most reps").tag(true)
       }.pickerStyle(.segmented)
       Picker("Period", selection: $days) {
         Text("1M").tag(30)
@@ -321,22 +459,23 @@ struct StrengthChart: View {
       }.pickerStyle(.segmented)
       if let current, !loading {
         let metric = HStack(alignment: .firstTextBaseline, spacing: 6) {
-          Text(current.value * scale, format: .number.precision(.fractionLength(0...2)))
+          Text(current.value * metricScale, format: .number.precision(.fractionLength(0...2)))
             .font(.system(.largeTitle, design: .rounded, weight: .bold)).monospacedDigit()
             .lineLimit(1).minimumScaleFactor(0.6)
-          Text(unit).font(.headline).foregroundStyle(.secondary).fixedSize()
+          Text(metricUnit).font(.headline).foregroundStyle(.secondary).fixedSize()
         }
         let date = Text(current.date, format: .dateTime.month().day().year())
           .foregroundStyle(.secondary)
-        ViewThatFits(in: .horizontal) {
+        if typeSize >= .xxLarge {
+          VStack(alignment: .leading, spacing: 4) {
+            metric
+            date
+          }.frame(maxWidth: .infinity, alignment: .leading)
+        } else {
           HStack(alignment: .firstTextBaseline) {
             metric.fixedSize()
             Spacer()
             date.fixedSize()
-          }
-          VStack(alignment: .leading, spacing: 4) {
-            metric
-            date
           }
         }
       }
@@ -352,19 +491,14 @@ struct StrengthChart: View {
           .font(.subheadline).foregroundStyle(.secondary)
           .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
       } else {
-        let values = points.map { $0.value * scale }
-        let low = values.min() ?? 0
-        let high = values.max() ?? 0
-        let padding = max(1, (high - low) * 0.15, high * 0.025)
-        let baseline = max(0, (low - padding).rounded(.down))
         Chart {
           ForEach(points) { point in
-            AreaMark(x: .value("Date", point.date), yStart: .value(unit, baseline),
-              yEnd: .value(unit, point.value * scale))
+            AreaMark(x: .value("Date", point.date), yStart: .value(metricUnit, metrics.baseline),
+              yEnd: .value(metricUnit, point.value * metricScale))
               .foregroundStyle(LinearGradient(colors: [Color.ember.opacity(0.22), Color.ember.opacity(0.01)],
                 startPoint: .top, endPoint: .bottom))
               .interpolationMethod(.linear)
-            LineMark(x: .value("Date", point.date), y: .value(unit, point.value * scale))
+            LineMark(x: .value("Date", point.date), y: .value(metricUnit, point.value * metricScale))
               .foregroundStyle(Color.ember)
               .interpolationMethod(.linear)
               .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round))
@@ -376,38 +510,41 @@ struct StrengthChart: View {
               RuleMark(x: .value("Date", current.date)).foregroundStyle(Color.ember.opacity(0.4))
                 .lineStyle(StrokeStyle(dash: [4, 4]))
             }
-            PointMark(x: .value("Date", current.date), y: .value(unit, current.value * scale))
+            PointMark(x: .value("Date", current.date), y: .value(metricUnit, current.value * metricScale))
               .foregroundStyle(Color.ember).symbolSize(80)
           }
         }
         .chartXScale(range: .plotDimension(padding: 10))
-        .chartYScale(domain: baseline...(high + padding).rounded(.up))
+        .chartYScale(domain: metrics.baseline...metrics.upper)
         .chartXSelection(value: $selection).frame(height: 190)
       }
     }
-    .task(id: "\(days)-\(useReps)-\(store.revision)") {
-      guard let url = store.database?.url else { return }
+    .onChange(of: scale) { _, newScale in
+      if !shownReps {
+        metrics = ChartMetrics(points: points, scale: newScale)
+      }
+    }
+    .task(id: "\(days)-\(userReps.map(String.init) ?? "auto")-\(store.revision)") {
       selection = nil
       loading = true
       let start =
         days == 0
         ? Date.distantPast
         : Calendar.current.date(byAdding: .day, value: -days, to: .now) ?? .distantPast
-      let request = Task.detached(priority: .userInitiated) { [name] in
-        try Database(url, reader: true).series(name: name, since: start, reps: useReps)
-      }
+      let liftName = name
+      let preferReps = userReps
       do {
-        let values = try await withTaskCancellationHandler(
-          operation: { try await request.value }, onCancel: { request.cancel() })
-        try Task.checkCancellation()
-        if reps == nil && !values.isEmpty && values.allSatisfy({ $0.value == 0 }) {
-          reps = true
-          return
+        let result = try await store.read {
+          try $0.seriesWithFallback(name: liftName, since: start, preferReps: preferReps)
         }
-        points = values
+        try Task.checkCancellation()
+        shownReps = result.isReps
+        points = result.points
+        metrics = ChartMetrics(points: result.points, scale: result.isReps ? 1.0 : scale)
         loading = false
       } catch is CancellationError { return } catch {
         points = []
+        metrics = ChartMetrics(points: [], scale: 1.0)
         loading = false
         store.error = error.localizedDescription
       }

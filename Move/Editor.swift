@@ -71,6 +71,16 @@ struct RoutineSheet: View {
   var body: some View { WorkoutEditor(workout: $original, live: false) }
 }
 
+private struct RoutineHistoryQuery: Equatable {
+  let name: String
+  let revision: Int
+}
+
+private struct LiftHistoryQuery: Equatable {
+  let keys: Set<String>
+  let revision: Int
+}
+
 struct WorkoutEditor: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.dynamicTypeSize) private var typeSize
@@ -80,6 +90,11 @@ struct WorkoutEditor: View {
   var live: Bool
   @State private var lastWorkout: Workout?
   @State private var priorSets = [String: PreviousSets]()
+  @State private var priorLabels = [String: [String]]()
+  @State private var queriedKeys = Set<String>()
+  @State private var loadedRoutineName: String?
+  @State private var loadedRoutineRevision = -1
+  @State private var loadedLiftRevision = -1
   @State private var removing: Exercise?
   @State private var swapping: Exercise?
   @State private var editingName: Exercise?
@@ -136,7 +151,7 @@ struct WorkoutEditor: View {
                   .animation(reduceMotion ? nil : .snappy, value: completedCount)
               }
             }.font(.system(.headline, design: .rounded)).padding(.vertical, 4)
-          } else if store.journal.active == nil {
+          } else if store.active == nil {
             Button("Start Workout", systemImage: "play.fill") {
               save()
               store.pendingStart = workout
@@ -148,14 +163,14 @@ struct WorkoutEditor: View {
         ForEach(workout.exercises.enumerated(), id: \.element.id) { index, exercise in
           ExerciseSection(
             snapshot: exercise, index: index, exercise: $workout.exercises[index], live: live, editing: $editing,
-            previous: priorSets[exercise.historyKey]?.sets ?? [],
+            previous: priorLabels[exercise.historyKey] ?? [],
             editingTarget: $editingTarget,
             completedSet: {
               guard workout.hasPendingSets else {
                 TimerControl.shared.stop()
                 return
               }
-              TimerControl.shared.start(store.journal.rest, name: exercise.name)
+              TimerControl.shared.start(store.rest, name: exercise.name)
             },
             revert: {
               editing = false
@@ -203,24 +218,65 @@ struct WorkoutEditor: View {
           }
         }
       }
-      .task(id: [workout.name, String(store.revision)] + workout.exercises.map(\.historyKey)) {
-        guard let url = store.database?.url else { return }
+      .task(id: RoutineHistoryQuery(name: workout.name, revision: store.revision)) {
         let name = workout.name
-        let names = Set(workout.exercises.map(\.historyKey))
-        let task = Task.detached(priority: .userInitiated) {
-          let reader = try Database(url, reader: true)
-          return try reader.previous(routine: name, lifts: names)
+        let revision = store.revision
+        if name.isEmpty {
+          lastWorkout = nil
+          loadedRoutineName = name
+          loadedRoutineRevision = revision
+          return
         }
-        let result = await withTaskCancellationHandler {
-          try? await task.value
-        } onCancel: {
-          task.cancel()
+        if loadedRoutineRevision == revision, loadedRoutineName != nil, loadedRoutineName != name {
+          do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
         }
-        if let result, !Task.isCancelled {
-          lastWorkout = result.0
-          priorSets = result.1
+        guard let result = try? await store.read({ try $0.workout(routine: name) }),
+          !Task.isCancelled
+        else { return }
+        lastWorkout = result
+        loadedRoutineName = name
+        loadedRoutineRevision = revision
+      }
+      .task(id: LiftHistoryQuery(keys: Set(workout.exercises.map(\.historyKey)), revision: store.revision)) {
+        let revision = store.revision
+        let keys = Set(workout.exercises.map(\.historyKey))
+        let reset = loadedLiftRevision != revision
+        let missing = reset ? keys : keys.subtracting(queriedKeys)
+        if missing.isEmpty {
+          if reset {
+            priorSets = [:]
+            priorLabels = [:]
+            queriedKeys = []
+            loadedLiftRevision = revision
+          }
+          return
+        }
+        guard let fetched = try? await store.read({ try $0.previous(routine: "", lifts: missing).1 }),
+          !Task.isCancelled
+        else { return }
+        let scale = store.scale
+        let unit = store.unit
+        if reset {
+          priorSets = fetched
+          var labels = [String: [String]]()
+          labels.reserveCapacity(fetched.count)
+          for (key, value) in fetched {
+            labels[key] = Self.formatPrevious(
+              value.sets, timed: key.localizedCaseInsensitiveContains("plank"), scale: scale, unit: unit)
+          }
+          priorLabels = labels
+          queriedKeys = missing
+          loadedLiftRevision = revision
+        } else {
+          for (key, value) in fetched {
+            priorSets[key] = value
+            priorLabels[key] = Self.formatPrevious(
+              value.sets, timed: key.localizedCaseInsensitiveContains("plank"), scale: scale, unit: unit)
+          }
+          queriedKeys.formUnion(missing)
         }
       }
+      .onChange(of: store.pounds) { rebuildPriorLabels() }
       .alert(
         "Remove exercise?",
         isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
@@ -306,9 +362,8 @@ struct WorkoutEditor: View {
         }
       }
       .safeAreaInset(edge: .bottom, spacing: 0) {
-        if live && !editing && TimerControl.shared.timer != nil {
-          RestBar().padding(.vertical, 6).frame(maxWidth: .infinity)
-            .background(Color(uiColor: .systemGroupedBackground))
+        if live && !editing {
+          RestBar()
         }
       }
       .sheet(isPresented: $picking) {
@@ -337,20 +392,43 @@ struct WorkoutEditor: View {
     }
   }
 
+  private static func formatPrevious(
+    _ entries: [Entry], timed: Bool, scale: Double, unit: String
+  ) -> [String] {
+    entries.map { entry in
+      if entry.weight == 0 { return "\(entry.reps) " + (timed ? "sec" : "reps") }
+      let load = (entry.weight * scale).formatted(.number.precision(.fractionLength(0...2)))
+      return "\(load) \(unit) × \(entry.reps)"
+    }
+  }
+
+  private func rebuildPriorLabels() {
+    let scale = store.scale
+    let unit = store.unit
+    priorLabels = Dictionary(
+      uniqueKeysWithValues: priorSets.map { key, value in
+        (
+          key,
+          Self.formatPrevious(
+            value.sets, timed: key.localizedCaseInsensitiveContains("plank"), scale: scale, unit: unit)
+        )
+      })
+  }
+
   func close(save: Bool) {
     Task {
-      if save { await store.finish() } else { store.journal.active = nil }
-      guard store.journal.active == nil else { return }
+      if save { await store.finish() } else { store.active = nil }
+      guard store.active == nil else { return }
       dismiss()
       TimerControl.shared.stop()
     }
   }
 
   func save() {
-    if let i = store.journal.routines.firstIndex(where: { $0.id == workout.id }) {
-      store.journal.routines[i] = workout
+    if let i = store.routines.firstIndex(where: { $0.id == workout.id }) {
+      store.routines[i] = workout
     } else {
-      store.journal.routines.append(workout)
+      store.routines.append(workout)
     }
   }
 }
@@ -370,7 +448,7 @@ struct ExerciseSection: View, Equatable {
   @Binding var exercise: Exercise
   let live: Bool
   var editing: FocusState<Bool>.Binding
-  let previous: [Entry]
+  let previous: [String]
   @Binding var editingTarget: Entry?
   let completedSet: () -> Void
   let revert: () -> Void
@@ -386,15 +464,9 @@ struct ExerciseSection: View, Equatable {
     return first
   }
 
-  private func previousResult(_ entry: Entry) -> String {
-    if entry.weight == 0 { return "\(entry.reps) " + (timed ? "sec" : "reps") }
-    let load = (entry.weight * store.journal.scale).formatted(
-      .number.precision(.fractionLength(0...2)))
-    return "\(load) \(store.journal.unit) × \(entry.reps)"
-  }
-
   var body: some View {
-    let scale = store.journal.scale
+    let scale = store.scale
+    let unit = store.unit
     let common = sharedGoal
     let numberWidth: CGFloat = live && common == nil ? 66 : 28
     Section {
@@ -403,7 +475,7 @@ struct ExerciseSection: View, Equatable {
           Text("Set").frame(width: numberWidth, alignment: .leading)
           if !previous.isEmpty { Text("Previous").frame(maxWidth: .infinity) }
           if live {
-            Text(store.journal.unit).frame(maxWidth: .infinity)
+            Text(unit).frame(maxWidth: .infinity)
             Text(timed ? "Seconds" : "Reps").frame(maxWidth: .infinity)
             Text("Done").frame(width: 44)
           } else {
@@ -415,7 +487,7 @@ struct ExerciseSection: View, Equatable {
       ForEach(snapshot.sets.enumerated(), id: \.element.id) { offset, item in
         let entry = $exercise.sets[offset]
         let index = offset + 1
-        let prior = previous.indices.contains(offset) ? previousResult(previous[offset]) : nil
+        let prior = previous.indices.contains(offset) ? previous[offset] : nil
         let layout =
           large
           ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
@@ -455,7 +527,7 @@ struct ExerciseSection: View, Equatable {
             }.buttonStyle(.borderless)
               .accessibilityLabel("Set \(index) target").accessibilityValue(item.goal.label)
           } else {
-            if large { Text("Weight (\(store.journal.unit))") }
+            if large { Text("Weight (\(unit))") }
             TextField(
               "",
               value: Binding<Double?>(
@@ -576,52 +648,56 @@ struct RestBar: View {
   private let control = TimerControl.shared
 
   var body: some View {
-    VStack {
-      if control.timer?.phase == .ringing {
-        Button("Rest Complete", systemImage: "checkmark.circle.fill", action: control.stop)
-          .buttonStyle(.glassProminent).controlSize(.large)
-      } else if let timer = control.timer {
-        let paused = timer.phase.deadline == nil
-        let stacked = typeSize >= .xxLarge
-        let diameter = min(62, max(44, buttonDiameter))
-        let layout = stacked
-          ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(spacing: 10))
-        layout {
-          HStack {
-            Image(systemName: timer.usesAlarm ? "timer" : "bell.slash")
-              .foregroundStyle(Color.ember)
-              .accessibilityLabel(timer.usesAlarm ? "Rest timer" : "Silent rest timer")
-            RestTime(phase: timer.phase).font(.system(.title2, design: .rounded, weight: .bold)).fixedSize()
-              .accessibilityIdentifier("restCountdown")
+    if control.timer != nil {
+      VStack {
+        if control.timer?.phase == .ringing {
+          Button("Rest Complete", systemImage: "checkmark.circle.fill", action: control.stop)
+            .buttonStyle(.glassProminent).controlSize(.large)
+        } else if let timer = control.timer {
+          let paused = timer.phase.deadline == nil
+          let stacked = typeSize >= .xxLarge
+          let diameter = min(62, max(44, buttonDiameter))
+          let layout = stacked
+            ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(spacing: 10))
+          layout {
+            HStack {
+              Image(systemName: timer.usesAlarm ? "timer" : "bell.slash")
+                .foregroundStyle(Color.ember)
+                .accessibilityLabel(timer.usesAlarm ? "Rest timer" : "Silent rest timer")
+              RestTime(phase: timer.phase).font(.system(.title2, design: .rounded, weight: .bold)).fixedSize()
+                .accessibilityIdentifier("restCountdown")
+            }
+            if !stacked { Spacer(minLength: 0) }
+            HStack(spacing: 8) {
+              Button(action: control.togglePause) {
+                Label(paused ? "Resume timer" : "Pause timer", systemImage: paused ? "play.fill" : "pause.fill")
+                  .labelStyle(.iconOnly).contentTransition(.symbolEffect(.replace))
+                  .animation(reduceMotion ? nil : .snappy, value: paused)
+                  .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                  .frame(width: diameter, height: diameter)
+                  .background((paused ? Color.green : Color.ember).opacity(0.16), in: .circle)
+              }.foregroundStyle(paused ? Color.green : Color.ember)
+              if !paused {
+                Button("+30s") { Task { await control.extend() } }
+                  .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                  .lineLimit(1).minimumScaleFactor(0.65).frame(minWidth: 48, minHeight: 44)
+              }
+              Button(action: control.stop) {
+                Label("Skip", systemImage: "xmark").labelStyle(.iconOnly)
+                  .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                  .frame(width: diameter, height: diameter).background(.quaternary, in: .circle)
+              }
+            }.buttonStyle(.plain).font(.headline)
           }
-          if !stacked { Spacer(minLength: 0) }
-          HStack(spacing: 8) {
-            Button(action: control.togglePause) {
-              Label(paused ? "Resume timer" : "Pause timer", systemImage: paused ? "play.fill" : "pause.fill")
-                .labelStyle(.iconOnly).contentTransition(.symbolEffect(.replace))
-                .animation(reduceMotion ? nil : .snappy, value: paused)
-                .dynamicTypeSize(...DynamicTypeSize.accessibility2)
-                .frame(width: diameter, height: diameter)
-                .background((paused ? Color.green : Color.ember).opacity(0.16), in: .circle)
-            }.foregroundStyle(paused ? Color.green : Color.ember)
-            if !paused {
-              Button("+30s") { Task { await control.extend() } }
-                .dynamicTypeSize(...DynamicTypeSize.accessibility2)
-                .lineLimit(1).minimumScaleFactor(0.65).frame(minWidth: 48, minHeight: 44)
-            }
-            Button(action: control.stop) {
-              Label("Skip", systemImage: "xmark").labelStyle(.iconOnly)
-                .dynamicTypeSize(...DynamicTypeSize.accessibility2)
-                .frame(width: diameter, height: diameter).background(.quaternary, in: .circle)
-            }
-          }.buttonStyle(.plain).font(.headline)
+          .frame(maxWidth: .infinity)
+          .padding(.leading, stacked ? 10 : 18).padding(.trailing, 10).padding(.vertical, stacked ? 5 : 8)
+          .contentShape(Rectangle())
+          .glassEffect(.regular, in: .rect(cornerRadius: 30)).padding(.horizontal)
+          .transition(.identity)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.leading, stacked ? 10 : 18).padding(.trailing, 10).padding(.vertical, stacked ? 5 : 8)
-        .contentShape(Rectangle())
-        .glassEffect(.regular, in: .rect(cornerRadius: 30)).padding(.horizontal)
-        .transition(.identity)
       }
+      .padding(.vertical, 6).frame(maxWidth: .infinity)
+      .background(Color(uiColor: .systemGroupedBackground))
     }
   }
 }
