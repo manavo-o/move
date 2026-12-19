@@ -139,15 +139,25 @@ struct Journal: Codable {
   func scheduledWorkout(from date: Date, sessions: [SessionRow], calendar: Calendar = .current)
     -> (workout: Workout, date: Date)?
   {
+    Self.scheduledWorkout(
+      schedule: schedule, routines: routines, from: date, sessions: sessions, calendar: calendar)
+  }
+
+  static func scheduledWorkout(
+    schedule: [Int: UUID]?, routines: [Workout], from date: Date, sessions: [SessionRow],
+    calendar: Calendar = .current
+  ) -> (workout: Workout, date: Date)? {
     guard let schedule, !schedule.isEmpty else { return nil }
     for offset in 0...7 {
       guard let day = calendar.date(byAdding: .day, value: offset, to: date),
         let id = schedule[calendar.component(.weekday, from: day)],
         let routine = routines.first(where: { $0.id == id })
       else { continue }
-      if offset == 0, sessions.contains(where: {
-        $0.name == routine.name && calendar.isDate($0.end, inSameDayAs: day)
-      }) {
+      if offset == 0,
+        sessions.contains(where: {
+          $0.name == routine.name && calendar.isDate($0.end, inSameDayAs: day)
+        })
+      {
         continue
       }
       return (routine, day)
@@ -179,63 +189,272 @@ struct Journal: Codable {
   }
 }
 
-private final class JournalQueue {
-  private let queue = DispatchQueue(label: "Move.journal", qos: .userInitiated)
-  private final class Batch {
-    let value = Mutex<Journal?>(nil)
-  }
-  private var batch: Batch?
+private struct QueueBox<Value>: @unchecked Sendable {
+  let value: Value
+}
 
-  func submit(_ journal: Journal, to database: Database, failed: @escaping (String) -> Void) {
-    if let batch,
-      batch.value.withLock({ value in
-        guard value != nil else { return false }
-        value = journal
-        return true
-      })
-    {
-      return
+private final class JournalQueue {
+  private struct Pending {
+    var base: Journal?
+    var baseScheduled = false
+    var active: Workout??
+    var activeToken: UInt64 = 0
+    var activeWorkItem: DispatchWorkItem?
+    var activeScheduled = false
+  }
+
+  private let queue = DispatchQueue(label: "Move.journal", qos: .userInitiated)
+  private let debounceInterval: DispatchTimeInterval = .milliseconds(350)
+  private let pending = Mutex(Pending())
+
+  func submitBase(_ journal: Journal, to database: Database, failed: @escaping (String) -> Void) {
+    let box = QueueBox(value: database)
+    var base = journal
+    base.active = nil
+    let shouldEnqueue = pending.withLock { state in
+      state.base = base
+      guard !state.baseScheduled else { return false }
+      state.baseScheduled = true
+      return true
     }
-    let next = Batch()
-    next.value.withLock { $0 = journal }
-    batch = next
-    queue.async {
-      let snapshot = next.value.withLock { value in
-        defer { value = nil }
-        return value
+    guard shouldEnqueue else { return }
+    queue.async { [weak self] in
+      guard let self else { return }
+      let snapshot = self.pending.withLock { state -> Journal? in
+        defer {
+          state.base = nil
+          state.baseScheduled = false
+        }
+        return state.base
       }
       guard let snapshot else { return }
-      do { try database.save(snapshot) } catch {
+      do { try box.value.saveBase(snapshot) } catch {
         let message = error.localizedDescription
         DispatchQueue.main.async { failed(message) }
       }
     }
   }
 
-  @MainActor func perform<T>(_ operation: @escaping () throws -> T) async throws -> T {
-    batch = nil
+  func submitActive(
+    _ active: Workout?, to database: Database, immediate: Bool,
+    failed: @escaping (String) -> Void
+  ) {
+    let box = QueueBox(value: database)
+    if immediate {
+      let shouldEnqueue = pending.withLock { state in
+        state.activeToken &+= 1
+        state.activeWorkItem?.cancel()
+        state.activeWorkItem = nil
+        state.active = .some(active)
+        guard !state.activeScheduled else { return false }
+        state.activeScheduled = true
+        return true
+      }
+      guard shouldEnqueue else { return }
+      queue.async { [weak self] in
+        guard let self else { return }
+        let snapshot = self.pending.withLock { state -> Workout?? in
+          defer {
+            state.active = nil
+            state.activeScheduled = false
+          }
+          return state.active
+        }
+        guard let snapshot else { return }
+        do { try box.value.saveActive(snapshot) } catch {
+          let message = error.localizedDescription
+          DispatchQueue.main.async { failed(message) }
+        }
+      }
+      return
+    }
+    let work = pending.withLock { state -> DispatchWorkItem in
+      state.activeToken &+= 1
+      let token = state.activeToken
+      state.activeWorkItem?.cancel()
+      state.active = .some(active)
+      let item = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        let snapshot = self.pending.withLock { current -> Workout?? in
+          guard current.activeToken == token else { return nil }
+          defer {
+            current.active = nil
+            current.activeWorkItem = nil
+          }
+          return current.active
+        }
+        guard let snapshot else { return }
+        do { try box.value.saveActive(snapshot) } catch {
+          let message = error.localizedDescription
+          DispatchQueue.main.async { failed(message) }
+        }
+      }
+      state.activeWorkItem = item
+      return item
+    }
+    queue.asyncAfter(deadline: .now() + debounceInterval, execute: work)
+  }
+
+  @MainActor func perform<T>(
+    database: Database, replacePending: Bool, token: CancellationToken,
+    _ operation: @escaping (Database) throws -> T
+  ) async throws -> T {
+    let box = QueueBox(value: database)
+    let flushed = pending.withLock { state -> (base: Journal?, active: Workout??) in
+      state.activeToken &+= 1
+      state.activeWorkItem?.cancel()
+      state.activeWorkItem = nil
+      if replacePending {
+        state.base = nil
+        state.active = nil
+        return (nil, nil)
+      }
+      let base = state.base
+      let active = state.active
+      state.base = nil
+      state.active = nil
+      return (base, active)
+    }
     return try await withCheckedThrowingContinuation { continuation in
-      queue.async { continuation.resume(with: Result(catching: operation)) }
+      queue.async {
+        if let base = flushed.base {
+          do { try box.value.saveBase(base) } catch {
+            continuation.resume(throwing: error)
+            return
+          }
+        }
+        if let active = flushed.active {
+          do { try box.value.saveActive(active) } catch {
+            continuation.resume(throwing: error)
+            return
+          }
+        }
+        if token.isCancelled {
+          continuation.resume(throwing: CancellationError())
+          return
+        }
+        box.value.cancellation = token
+        defer { box.value.cancellation = nil }
+        continuation.resume(with: Result { try operation(box.value) })
+      }
+    }
+  }
+}
+
+private final class ReaderQueue {
+  private let queue = DispatchQueue(label: "Move.reader", qos: .userInitiated)
+  private let database: QueueBox<Database>
+
+  init(_ database: Database) {
+    self.database = QueueBox(value: database)
+  }
+
+  func perform<T>(
+    token: CancellationToken, _ operation: @escaping (Database) throws -> T
+  ) async throws -> T {
+    let box = database
+    return try await withCheckedThrowingContinuation { continuation in
+      queue.async {
+        if token.isCancelled {
+          continuation.resume(throwing: CancellationError())
+          return
+        }
+        box.value.cancellation = token
+        defer { box.value.cancellation = nil }
+        continuation.resume(with: Result { try operation(box.value) })
+      }
     }
   }
 }
 
 @Observable final class Store {
-  @ObservationIgnored private var state: Journal
-  var journal: Journal {
+  var routines: [Workout] {
+    didSet { saveBase() }
+  }
+  var schedule: [Int: UUID]? {
+    didSet { saveBase() }
+  }
+  @ObservationIgnored private var activeState: Workout?
+  @ObservationIgnored private var activeDirty = false
+  var active: Workout? {
     get {
-      access(keyPath: \.journal)
-      return state
+      access(keyPath: \.active)
+      return activeState
     }
     set {
-      withMutation(keyPath: \.journal) { state = newValue }
-      save()
+      activeDirty = false
+      withMutation(keyPath: \.active) { activeState = newValue }
+      saveActive(immediate: true)
     }
   }
+  var healthQueue: [UUID]? {
+    didSet { saveBase() }
+  }
+  var goal: Int {
+    didSet { saveBase() }
+  }
+  var rest: Int {
+    didSet { saveBase() }
+  }
+  var pounds: Bool {
+    didSet { saveBase() }
+  }
+  var unit: String { pounds ? "lb" : "kg" }
+  var scale: Double { pounds ? 2.20462262185 : 1 }
+
+  @ObservationIgnored private var batchingBase = false
+
+  private func baseSnapshot() -> Journal {
+    Journal(
+      routines: routines, schedule: schedule, active: nil, healthQueue: healthQueue,
+      goal: goal, rest: rest, pounds: pounds)
+  }
+
+  private func snapshot() -> Journal {
+    Journal(
+      routines: routines, schedule: schedule, active: active, healthQueue: healthQueue,
+      goal: goal, rest: rest, pounds: pounds)
+  }
+
+  var journal: Journal {
+    get { snapshot() }
+    set {
+      batchingBase = true
+      routines = newValue.routines
+      if schedule != newValue.schedule { schedule = newValue.schedule }
+      if healthQueue != newValue.healthQueue { healthQueue = newValue.healthQueue }
+      if goal != newValue.goal { goal = newValue.goal }
+      if rest != newValue.rest { rest = newValue.rest }
+      if pounds != newValue.pounds { pounds = newValue.pounds }
+      batchingBase = false
+      saveBase()
+      active = newValue.active
+    }
+  }
+
+  func removeRoutine(_ id: UUID) {
+    batchingBase = true
+    routines.removeAll { $0.id == id }
+    let filtered = schedule?.filter { $0.value != id }
+    schedule = filtered?.isEmpty == true ? nil : filtered
+    batchingBase = false
+    saveBase()
+  }
+
+  func scheduledWorkout(
+    from date: Date, sessions: [SessionRow], calendar: Calendar = .current
+  ) -> (workout: Workout, date: Date)? {
+    Journal.scheduledWorkout(
+      schedule: schedule, routines: routines, from: date, sessions: sessions, calendar: calendar)
+  }
+
   var error: String?
   var presenting = false {
     didSet {
-      if oldValue && !presenting { withMutation(keyPath: \.journal) {} }
+      if oldValue && !presenting && activeDirty {
+        activeDirty = false
+        withMutation(keyPath: \.active) {}
+      }
     }
   }
   var pendingStart: Workout?
@@ -245,136 +464,272 @@ private final class JournalQueue {
     self.pendingStart = nil
     start(pendingStart)
   }
+
   private(set) var database: Database?
+  @ObservationIgnored private var reader: ReaderQueue?
   private(set) var latest: SessionRow?
   private(set) var totals = [String: Int]()
+  @ObservationIgnored private var totalsByNormalized = [String: [String]]()
+  @ObservationIgnored private var totalsByCanonical = [String: [String]]()
+  @ObservationIgnored private var totalsIndexReady = false
   private(set) var revision = 0
+
+  private func setTotals(_ next: [String: Int]) {
+    totals = next
+    totalsIndexReady = false
+    totalsByNormalized.removeAll(keepingCapacity: true)
+    totalsByCanonical.removeAll(keepingCapacity: true)
+  }
+
+  private func ensureTotalsIndex() {
+    guard !totalsIndexReady else { return }
+    var byNormalized = [String: [String]]()
+    var byCanonical = [String: [String]]()
+    for key in totals.keys {
+      let norm = ExerciseSearch.normalize(key)
+      if !norm.isEmpty { byNormalized[norm, default: []].append(key) }
+      if let canon = ExerciseSearch.canonical(key) {
+        byCanonical[canon, default: []].append(key)
+      }
+    }
+    totalsByNormalized = byNormalized
+    totalsByCanonical = byCanonical
+    totalsIndexReady = true
+  }
 
   func matchingHistory(for name: String) -> String? {
     if totals[name] != nil { return name }
     let normalized = ExerciseSearch.normalize(name)
     guard !normalized.isEmpty else { return nil }
-    let aliases = Set(journal.routines.flatMap(\.exercises).compactMap { lift in
-      lift.name == name && totals[lift.historyKey] != nil ? lift.historyKey : nil
-    })
-    if aliases.count == 1 { return aliases.first }
+    var alias: String?
+    var ambiguousAlias = false
+    for routine in routines {
+      for lift in routine.exercises where lift.name == name {
+        let key = lift.historyKey
+        guard totals[key] != nil else { continue }
+        if alias == nil {
+          alias = key
+        } else if alias != key {
+          ambiguousAlias = true
+          break
+        }
+      }
+      if ambiguousAlias { break }
+    }
+    if !ambiguousAlias, let alias { return alias }
     let canonical = ExerciseSearch.canonical(name)
     if let canonical, totals[canonical] != nil { return canonical }
-    let matches = totals.keys.filter {
-      ExerciseSearch.normalize($0) == normalized
-        || (canonical != nil && ExerciseSearch.canonical($0) == canonical)
+    ensureTotalsIndex()
+    var matched: String?
+    if let entries = totalsByNormalized[normalized] {
+      for entry in entries {
+        if matched == nil {
+          matched = entry
+        } else if matched != entry {
+          return nil
+        }
+      }
     }
-    return matches.count == 1 ? matches.first : nil
+    if let canonical, let entries = totalsByCanonical[canonical] {
+      for entry in entries {
+        if matched == nil {
+          matched = entry
+        } else if matched != entry {
+          return nil
+        }
+      }
+    }
+    return matched
   }
 
   private(set) var finishes = 0
   private(set) var lastFinishedID: UUID?
   @ObservationIgnored private let writer = JournalQueue()
   private(set) var committing = false
-  @ObservationIgnored private var changedDuringCommit = false
+  @ObservationIgnored private var changedBaseDuringCommit = false
+  @ObservationIgnored private var changedActiveDuringCommit = false
 
   init(url: URL = URL.applicationSupportDirectory.appending(path: "journal.json")) {
+    var initial = Journal()
+    var openedDB: Database?
+    var openedReader: ReaderQueue?
+    var initialLatest: SessionRow?
+    var initialTotals = [String: Int]()
+    var initError: String?
     do {
       try FileManager.default.createDirectory(
         at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
       let db = try Database(url.appendingPathExtension("sqlite"))
       if let existing = try db.load() {
-        state = existing
+        initial = existing
+        if try db.needsActiveSplitMigration() {
+          try db.save(existing)
+        }
       } else if FileManager.default.fileExists(atPath: url.path) {
         struct Legacy: Decodable { var history: [Workout] }
         let data = try Data(contentsOf: url)
-        let legacy = try JSONDecoder().decode(Legacy.self, from: data)
-        let state = try JSONDecoder().decode(Journal.self, from: data)
+        let decoder = JSONDecoder()
+        let legacy = try decoder.decode(Legacy.self, from: data)
+        let state = try decoder.decode(Journal.self, from: data)
         try db.transaction {
           for workout in legacy.history { try db.insert(workout) }
           try db.save(state)
         }
-        self.state = state
+        initial = state
       } else {
-        state = Journal()
+        initial = Journal()
       }
-      database = db
+      openedDB = db
+      openedReader = ReaderQueue(try Database(db.url, reader: true))
       do {
-        latest = try db.latest()
-        totals = try db.totals()
-      } catch { self.error = error.localizedDescription }
+        initialLatest = try db.latest()
+        initialTotals = try db.totals()
+      } catch { initError = error.localizedDescription }
     } catch {
-      state = Journal()
-      self.error =
+      initial = Journal()
+      initError =
         "Couldn’t open the journal. Changes won’t be saved. " + error.localizedDescription
+    }
+    batchingBase = true
+    routines = initial.routines
+    schedule = initial.schedule
+    activeState = initial.active
+    healthQueue = initial.healthQueue
+    goal = initial.goal
+    rest = initial.rest
+    pounds = initial.pounds
+    batchingBase = false
+    database = openedDB
+    reader = openedReader
+    latest = initialLatest
+    totals = initialTotals
+    error = initError
+  }
+
+  @MainActor func read<T>(_ operation: @escaping (Database) throws -> T) async throws -> T {
+    guard let reader else { throw DatabaseError(errorDescription: "Journal unavailable.") }
+    let token = CancellationToken()
+    return try await withTaskCancellationHandler {
+      try await reader.perform(token: token, operation)
+    } onCancel: {
+      token.cancel()
     }
   }
 
   @MainActor func perform<T>(_ operation: @escaping (Database) throws -> T) async throws -> T {
+    try await perform(replacePending: false, operation)
+  }
+
+  @MainActor private func perform<T>(
+    replacePending: Bool, _ operation: @escaping (Database) throws -> T
+  ) async throws -> T {
     guard let database else { throw DatabaseError(errorDescription: "Journal unavailable.") }
-    return try await writer.perform { try operation(database) }
+    let token = CancellationToken()
+    return try await withTaskCancellationHandler {
+      try await writer.perform(
+        database: database, replacePending: replacePending, token: token, operation)
+    } onCancel: {
+      token.cancel()
+    }
   }
 
   @MainActor func refresh() async {
     do {
-      let result = try await perform { (try $0.latest(), try $0.totals()) }
+      let result = try await read { (try $0.latest(), try $0.totals()) }
       latest = result.0
-      totals = result.1
+      setTotals(result.1)
       revision += 1
     } catch { self.error = error.localizedDescription }
   }
 
   func updateActive(_ workout: Workout) {
-    guard state.active?.id == workout.id else { return }
-    state.active = workout
-    save()
+    guard activeState?.id == workout.id else { return }
+    activeState = workout
+    activeDirty = true
+    saveActive(immediate: false)
   }
 
-  @MainActor func flushActive() async { _ = try? await writer.perform {} }
+  @MainActor func flushActive() async { _ = try? await perform { _ in } }
 
-  private func save() {
+  private func saveBase() {
+    guard !batchingBase else { return }
     if committing {
-      changedDuringCommit = true
+      changedBaseDuringCommit = true
       return
     }
     guard let database else { return }
-    writer.submit(state, to: database) { [weak self] message in self?.error = message }
+    writer.submitBase(baseSnapshot(), to: database) { [weak self] message in self?.error = message }
   }
 
-  @MainActor private func commit(_ snapshot: Journal, workout: Workout? = nil) async throws {
+  private func saveActive(immediate: Bool) {
+    guard !batchingBase else { return }
+    if committing {
+      changedActiveDuringCommit = true
+      return
+    }
+    guard let database else { return }
+    writer.submitActive(activeState, to: database, immediate: immediate) { [weak self] message in
+      self?.error = message
+    }
+  }
+
+  @MainActor private func commit(_ next: Journal, workout: Workout? = nil) async throws {
     guard !committing else { throw DatabaseError(errorDescription: "Journal busy. Try again.") }
     committing = true
     defer {
       committing = false
-      if changedDuringCommit {
-        changedDuringCommit = false
-        save()
+      if changedBaseDuringCommit {
+        changedBaseDuringCommit = false
+        saveBase()
+      }
+      if changedActiveDuringCommit {
+        changedActiveDuringCommit = false
+        saveActive(immediate: false)
       }
     }
-    try await perform { database in
+    try await perform(replacePending: true) { database in
       try database.transaction {
         if let workout { try database.insert(workout) }
-        try database.save(snapshot)
+        try database.save(next)
       }
     }
-    withMutation(keyPath: \.journal) {
-      if !changedDuringCommit {
-        state = snapshot
-      } else if let workout {
-        if state.active?.id == workout.id { state.active = nil }
-        if let end = workout.ended, end > workout.started { state.healthQueue?.append(workout.id) }
-      } else if let routine = snapshot.routines.last {
-        state.routines.append(routine)
+    batchingBase = true
+    defer { batchingBase = false }
+    if !changedBaseDuringCommit && !changedActiveDuringCommit {
+      if routines.count != next.routines.count || routines.map(\.id) != next.routines.map(\.id) {
+        routines = next.routines
       }
+      if schedule != next.schedule { schedule = next.schedule }
+      if healthQueue != next.healthQueue { healthQueue = next.healthQueue }
+      if goal != next.goal { goal = next.goal }
+      if rest != next.rest { rest = next.rest }
+      if pounds != next.pounds { pounds = next.pounds }
+      if activeState?.id != next.active?.id || activeDirty {
+        activeDirty = false
+        withMutation(keyPath: \.active) { activeState = next.active }
+      }
+    } else if let workout {
+      if activeState?.id == workout.id {
+        activeDirty = false
+        withMutation(keyPath: \.active) { activeState = nil }
+      }
+      if let end = workout.ended, end > workout.started { healthQueue?.append(workout.id) }
+    } else if let routine = next.routines.last {
+      routines.append(routine)
     }
   }
 
   @MainActor func addRoutine(_ routine: Workout) async throws {
-    var snapshot = state
-    snapshot.routines.append(routine)
-    try await commit(snapshot)
+    var next = snapshot()
+    next.routines.append(routine)
+    try await commit(next)
   }
 
   @MainActor func finish(at date: Date = .now) async {
-    var snapshot = state
-    guard let workout = snapshot.finish(at: date) else { return }
+    var next = snapshot()
+    guard let workout = next.finish(at: date) else { return }
     do {
-      try await commit(snapshot, workout: workout)
+      try await commit(next, workout: workout)
       await refresh()
       lastFinishedID = workout.id
       finishes += 1
@@ -391,7 +746,7 @@ private final class JournalQueue {
   }
 
   func start(_ routine: Workout) {
-    if journal.active == nil { journal.active = routine.fresh() }
+    if activeState == nil { active = routine.fresh() }
     presenting = true
   }
 }

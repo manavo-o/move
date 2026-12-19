@@ -1,5 +1,12 @@
 import Foundation
 import SQLite3
+import Synchronization
+
+final class CancellationToken: Sendable {
+  private let cancelled = Mutex(false)
+  var isCancelled: Bool { cancelled.withLock { $0 } }
+  func cancel() { cancelled.withLock { $0 = true } }
+}
 
 struct LiftPoint: Identifiable, Sendable {
   let date: Date
@@ -20,10 +27,34 @@ struct DatabaseError: LocalizedError {
 }
 
 final class Database {
+  private enum BindValue {
+    case text(String)
+    case real(Double)
+    case int(Int64)
+  }
+
   private var connection: OpaquePointer?
   let url: URL
+  var cancellation: CancellationToken?
+  private let encoder: JSONEncoder = {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .sortedKeys
+    return encoder
+  }()
+  private let decoder = JSONDecoder()
+  private var statements = [String: OpaquePointer]()
+  private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
   private var failure: DatabaseError {
     DatabaseError(errorDescription: String(cString: sqlite3_errmsg(connection)))
+  }
+
+  private var isOperationCancelled: Bool {
+    (cancellation?.isCancelled ?? false) || Task.isCancelled
+  }
+
+  func checkCancellation() throws {
+    if isOperationCancelled { throw CancellationError() }
   }
 
   init(_ url: URL, reader: Bool = false) throws {
@@ -35,6 +66,7 @@ final class Database {
     try execute(
       """
       PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=NORMAL;
       PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS session(
@@ -53,6 +85,30 @@ final class Database {
           PRIMARY KEY(sessionID,name)
       );
       CREATE TABLE IF NOT EXISTS totals(name TEXT PRIMARY KEY, sets INTEGER);
+      CREATE TABLE IF NOT EXISTS liftSummary(
+          name TEXT PRIMARY KEY, sets INTEGER NOT NULL, sessions INTEGER NOT NULL,
+          bestKg REAL NOT NULL, bestReps INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS routineSummary(name TEXT PRIMARY KEY, count INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS aliasSummary(name TEXT PRIMARY KEY, count INTEGER NOT NULL);
+      """)
+    if try integer("PRAGMA user_version") < 2 {
+      try transaction {
+        try execute(
+          """
+          DELETE FROM liftSummary;
+          INSERT INTO liftSummary
+            SELECT name, SUM(sets), COUNT(*), MAX(weight), MAX(reps) FROM lift GROUP BY name;
+          DELETE FROM routineSummary;
+          INSERT INTO routineSummary SELECT name, COUNT(*) FROM session GROUP BY name;
+          DELETE FROM aliasSummary;
+          INSERT INTO aliasSummary SELECT name, COUNT(*) FROM liftAlias GROUP BY name;
+          PRAGMA user_version = 2;
+          """)
+      }
+    }
+    try execute(
+      """
       CREATE TRIGGER IF NOT EXISTS accumulate AFTER INSERT ON lift BEGIN
           INSERT INTO totals VALUES(NEW.name,NEW.sets)
           ON CONFLICT(name) DO UPDATE SET sets=sets+NEW.sets;
@@ -61,16 +117,85 @@ final class Database {
           UPDATE totals SET sets=sets-OLD.sets WHERE name=OLD.name;
           DELETE FROM totals WHERE name=OLD.name AND sets=0;
       END;
+      CREATE TRIGGER IF NOT EXISTS liftSummaryInsert AFTER INSERT ON lift BEGIN
+          INSERT INTO liftSummary VALUES(NEW.name,NEW.sets,1,NEW.weight,NEW.reps)
+          ON CONFLICT(name) DO UPDATE SET
+            sets=sets+NEW.sets,
+            sessions=sessions+1,
+            bestKg=MAX(bestKg,NEW.weight),
+            bestReps=MAX(bestReps,NEW.reps);
+      END;
+      CREATE TRIGGER IF NOT EXISTS liftSummaryDelete AFTER DELETE ON lift BEGIN
+          UPDATE liftSummary SET
+            sets=sets-OLD.sets,
+            sessions=sessions-1,
+            bestKg=CASE
+              WHEN OLD.weight>=bestKg THEN COALESCE((SELECT MAX(weight) FROM lift WHERE name=OLD.name),0)
+              ELSE bestKg
+            END,
+            bestReps=CASE
+              WHEN OLD.reps>=bestReps THEN COALESCE((SELECT MAX(reps) FROM lift WHERE name=OLD.name),0)
+              ELSE bestReps
+            END
+          WHERE name=OLD.name;
+          DELETE FROM liftSummary WHERE name=OLD.name AND sessions<=0;
+      END;
+      CREATE TRIGGER IF NOT EXISTS routineSummaryInsert AFTER INSERT ON session BEGIN
+          INSERT INTO routineSummary VALUES(NEW.name,1)
+          ON CONFLICT(name) DO UPDATE SET count=count+1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS routineSummaryDelete AFTER DELETE ON session BEGIN
+          UPDATE routineSummary SET count=count-1 WHERE name=OLD.name;
+          DELETE FROM routineSummary WHERE name=OLD.name AND count<=0;
+      END;
+      CREATE TRIGGER IF NOT EXISTS aliasSummaryInsert AFTER INSERT ON liftAlias BEGIN
+          INSERT INTO aliasSummary VALUES(NEW.name,1)
+          ON CONFLICT(name) DO UPDATE SET count=count+1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS aliasSummaryDelete AFTER DELETE ON liftAlias BEGIN
+          UPDATE aliasSummary SET count=count-1 WHERE name=OLD.name;
+          DELETE FROM aliasSummary WHERE name=OLD.name AND count<=0;
+      END;
       """)
   }
-  private var statements = [String: OpaquePointer]()
+
   deinit {
     for statement in statements.values { sqlite3_finalize(statement) }
     sqlite3_close(connection)
   }
 
   private func execute(_ sql: String) throws {
-    guard sqlite3_exec(connection, sql, nil, nil, nil) == SQLITE_OK else { throw failure }
+    guard sqlite3_exec(connection, sql, nil, nil, nil) == SQLITE_OK else {
+      if isOperationCancelled { throw CancellationError() }
+      throw failure
+    }
+  }
+
+  private func integer(_ sql: String) throws -> Int64 {
+    var value: Int64 = 0
+    try query(sql) { value = sqlite3_column_int64($0, 0) }
+    return value
+  }
+
+  private func withReadSnapshot<T>(_ body: () throws -> T) throws -> T {
+    guard sqlite3_get_autocommit(connection) != 0 else { return try body() }
+    try execute("BEGIN")
+    defer { try? execute("ROLLBACK") }
+    return try body()
+  }
+
+  private func withCancellationHandler<T>(_ body: () throws -> T) throws -> T {
+    sqlite3_progress_handler(
+      connection,
+      4000,
+      { context in
+        guard let context else { return 0 }
+        let database = Unmanaged<Database>.fromOpaque(context).takeUnretainedValue()
+        return database.isOperationCancelled ? 1 : 0
+      },
+      Unmanaged.passUnretained(self).toOpaque())
+    defer { sqlite3_progress_handler(connection, 0, nil, nil) }
+    return try body()
   }
 
   func transaction(_ body: () throws -> Void) throws {
@@ -84,77 +209,191 @@ final class Database {
     }
   }
 
-  private func query(
-    _ sql: String, _ args: [String] = [], row: (OpaquePointer) throws -> Void = { _ in }
-  ) throws {
-    let statement: OpaquePointer
-    if let cached = statements.removeValue(forKey: sql) {
-      statement = cached
-    } else {
-      var prepared: OpaquePointer?
-      guard sqlite3_prepare_v2(connection, sql, -1, &prepared, nil) == SQLITE_OK, let prepared
-      else { throw failure }
-      statement = prepared
+  private func prepare(_ sql: String, cache: Bool = true) throws -> OpaquePointer {
+    if cache, let cached = statements.removeValue(forKey: sql) { return cached }
+    var prepared: OpaquePointer?
+    guard sqlite3_prepare_v2(connection, sql, -1, &prepared, nil) == SQLITE_OK, let prepared else {
+      throw failure
     }
-    defer {
+    return prepared
+  }
+
+  private func release(_ statement: OpaquePointer, for sql: String, cache: Bool = true) {
+    if cache && statements.count < 24 && statements[sql] == nil {
       sqlite3_reset(statement)
       sqlite3_clear_bindings(statement)
-      if statements.count < 24 && statements[sql] == nil {
-        statements[sql] = statement
-      } else {
-        sqlite3_finalize(statement)
-      }
+      statements[sql] = statement
+    } else {
+      sqlite3_finalize(statement)
     }
-    for (i, arg) in args.enumerated() {
-      let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-      guard sqlite3_bind_text(statement, Int32(i + 1), arg, -1, transient) == SQLITE_OK else {
+  }
+
+  private func bind(_ value: BindValue, at index: Int32, on statement: OpaquePointer) throws {
+    let status: Int32
+    switch value {
+    case .text(let string):
+      status = sqlite3_bind_text(statement, index, string, -1, transient)
+    case .real(let number):
+      status = sqlite3_bind_double(statement, index, number)
+    case .int(let integer):
+      status = sqlite3_bind_int64(statement, index, integer)
+    }
+    guard status == SQLITE_OK else { throw failure }
+  }
+
+  private func stepRows(_ statement: OpaquePointer, row: (OpaquePointer) throws -> Void) throws {
+    while true {
+      switch sqlite3_step(statement) {
+      case SQLITE_ROW:
+        try row(statement)
+      case SQLITE_DONE:
+        return
+      case SQLITE_INTERRUPT:
+        throw CancellationError()
+      default:
+        if isOperationCancelled { throw CancellationError() }
         throw failure
       }
     }
-    while true {
-      switch sqlite3_step(statement) {
-      case SQLITE_ROW: try row(statement)
-      case SQLITE_DONE: return
-      default: throw failure
+  }
+
+  private func query(
+    _ sql: String, _ args: [BindValue] = [], cache: Bool = true,
+    row: (OpaquePointer) throws -> Void = { _ in }
+  ) throws {
+    let statement = try prepare(sql, cache: cache)
+    defer { release(statement, for: sql, cache: cache) }
+    for (i, arg) in args.enumerated() {
+      try bind(arg, at: Int32(i + 1), on: statement)
+    }
+    try stepRows(statement, row: row)
+  }
+
+  private func executeUTF8(
+    _ sql: String, prefix: [BindValue] = [], utf8: Data
+  ) throws {
+    let statement = try prepare(sql)
+    defer { release(statement, for: sql) }
+    for (i, arg) in prefix.enumerated() {
+      try bind(arg, at: Int32(i + 1), on: statement)
+    }
+    let column = Int32(prefix.count + 1)
+    try utf8.withUnsafeBytes { raw in
+      let status: Int32
+      if let base = raw.baseAddress {
+        status = sqlite3_bind_text(
+          statement, column, base.assumingMemoryBound(to: CChar.self), Int32(raw.count), nil)
+      } else {
+        status = sqlite3_bind_text(statement, column, "", 0, nil)
       }
+      guard status == SQLITE_OK else { throw failure }
+      try stepRows(statement) { _ in }
     }
   }
 
   private func text(_ row: OpaquePointer, _ column: Int32 = 0) -> String {
-    String(cString: sqlite3_column_text(row, column))
+    guard let pointer = sqlite3_column_text(row, column) else { return "" }
+    return String(cString: pointer)
   }
 
-  private func payload(_ row: OpaquePointer, _ column: Int32 = 0) -> Data {
-    Data(bytes: sqlite3_column_blob(row, column), count: Int(sqlite3_column_bytes(row, column)))
+  private func decodePayload<T: Decodable>(
+    _ type: T.Type, _ row: OpaquePointer, _ column: Int32 = 0
+  ) throws -> T {
+    let count = Int(sqlite3_column_bytes(row, column))
+    guard count > 0, let bytes = sqlite3_column_blob(row, column) else {
+      return try decoder.decode(type, from: Data())
+    }
+    let view = Data(
+      bytesNoCopy: UnsafeMutableRawPointer(mutating: bytes), count: count, deallocator: .none)
+    return try decoder.decode(type, from: view)
   }
 
-  private func json<T: Encodable>(_ value: T) throws -> String {
-    String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+  private func rowMatchesRawBytes(_ row: OpaquePointer, _ first: Int32, _ second: Int32) -> Bool {
+    let leftCount = sqlite3_column_bytes(row, first)
+    let rightCount = sqlite3_column_bytes(row, second)
+    guard leftCount == rightCount else { return false }
+    if leftCount == 0 { return true }
+    guard let left = sqlite3_column_blob(row, first),
+      let right = sqlite3_column_blob(row, second)
+    else { return false }
+    return memcmp(left, right, Int(leftCount)) == 0
+  }
+
+  private static let nullJSON = Data("null".utf8)
+
+  func saveBase(_ journal: Journal) throws {
+    var base = journal
+    base.active = nil
+    let data = try encoder.encode(base)
+    try executeUTF8("INSERT OR REPLACE INTO state VALUES(1,?)", utf8: data)
+  }
+
+  func saveActive(_ active: Workout?) throws {
+    let data = try active.map { try encoder.encode($0) } ?? Self.nullJSON
+    try executeUTF8("INSERT OR REPLACE INTO state VALUES(2,?)", utf8: data)
   }
 
   func save(_ journal: Journal) throws {
-    try query("INSERT OR REPLACE INTO state VALUES(1,?)", [try json(journal)])
+    if sqlite3_get_autocommit(connection) != 0 {
+      try transaction {
+        try saveBase(journal)
+        try saveActive(journal.active)
+      }
+    } else {
+      try saveBase(journal)
+      try saveActive(journal.active)
+    }
   }
 
   func load() throws -> Journal? {
     var journal: Journal?
-    try query("SELECT payload FROM state WHERE id=1") {
-      journal = try JSONDecoder().decode(Journal.self, from: payload($0))
+    var hasActiveRow = false
+    var activeOverride: Workout?
+    try query("SELECT id, payload FROM state WHERE id IN (1, 2) ORDER BY id") { row in
+      let id = sqlite3_column_int64(row, 0)
+      if id == 1 {
+        journal = try decodePayload(Journal.self, row, 1)
+      } else if id == 2 {
+        hasActiveRow = true
+        activeOverride = try decodePayload(Workout?.self, row, 1)
+      }
     }
-    return journal
+    if var loaded = journal {
+      if hasActiveRow { loaded.active = activeOverride }
+      return loaded
+    }
+    if hasActiveRow {
+      var loaded = Journal()
+      loaded.active = activeOverride
+      return loaded
+    }
+    return nil
+  }
+
+  func needsActiveSplitMigration() throws -> Bool {
+    var hasBase = false
+    var hasActive = false
+    try query("SELECT id FROM state WHERE id IN (1, 2)") { row in
+      let id = sqlite3_column_int64(row, 0)
+      if id == 1 { hasBase = true }
+      if id == 2 { hasActive = true }
+    }
+    return hasBase && !hasActive
   }
 
   func insert(_ workout: Workout) throws {
     let id = workout.id.uuidString
-    let time = String((workout.ended ?? workout.started).timeIntervalSince1970)
-    try query(
+    let time = (workout.ended ?? workout.started).timeIntervalSince1970
+    let data = try encoder.encode(workout)
+    try executeUTF8(
       "INSERT INTO session VALUES(?,?,?,?,?,?)",
-      [
-        id, workout.name, time,
-        String(workout.exercises.count), String(workout.completedCount), try json(workout),
-      ])
+      prefix: [
+        .text(id), .text(workout.name), .real(time),
+        .int(Int64(workout.exercises.count)), .int(Int64(workout.completedCount)),
+      ],
+      utf8: data)
     for lift in workout.exercises where lift.historyName != nil {
-      try query("INSERT OR IGNORE INTO liftAlias VALUES(?,?)", [id, lift.name])
+      try query("INSERT OR IGNORE INTO liftAlias VALUES(?,?)", [.text(id), .text(lift.name)])
     }
     var lifts = [String: (weight: Double, reps: Int, count: Int)]()
     for exercise in workout.exercises {
@@ -167,96 +406,192 @@ final class Database {
     for (name, best) in lifts {
       try query(
         "INSERT INTO lift VALUES(?,?,?,?,?,?)",
-        [id, name, time, String(best.weight), String(best.reps), String(best.count)])
+        [
+          .text(id), .text(name), .real(time),
+          .real(best.weight), .int(Int64(best.reps)), .int(Int64(best.count)),
+        ])
     }
   }
 
   func forEachWorkout(_ visit: (Workout) throws -> Void) throws {
-    let decoder = JSONDecoder()
-    try query("SELECT payload FROM session ORDER BY ended, id") { row in
-      try Task.checkCancellation()
-      try visit(decoder.decode(Workout.self, from: payload(row)))
+    try withCancellationHandler {
+      try query("SELECT payload FROM session ORDER BY ended, id") { row in
+        try checkCancellation()
+        try visit(decodePayload(Workout.self, row))
+      }
     }
   }
 
   func mergePreview(_ url: URL, matches: (Workout, Workout) throws -> Bool) throws -> Int {
-    try query("ATTACH DATABASE ? AS preview", [url.path])
+    try query("ATTACH DATABASE ? AS preview", [.text(url.path)])
     defer { try? execute("DETACH DATABASE preview") }
     var skipped = 0
     try transaction {
-      sqlite3_progress_handler(connection, 4000, { _ in Task.isCancelled ? 1 : 0 }, nil)
-      defer { sqlite3_progress_handler(connection, 0, nil, nil) }
-      do {
-        let decoder = JSONDecoder()
-        try query(
-          """
-          SELECT s.payload, p.payload FROM preview.session p
-          CROSS JOIN main.session s ON s.id=p.id
-          """
-        ) { row in
-          try Task.checkCancellation()
-          let saved = try decoder.decode(Workout.self, from: payload(row))
-          let incoming = try decoder.decode(Workout.self, from: payload(row, 1))
-          guard try matches(saved, incoming) else {
-            throw DatabaseError(errorDescription: "A different workout already uses this ID.")
+      try withCancellationHandler {
+        do {
+          try query(
+            """
+            SELECT s.payload, p.payload FROM preview.session p
+            CROSS JOIN main.session s ON s.id=p.id
+            """
+          ) { row in
+            try checkCancellation()
+            if rowMatchesRawBytes(row, 0, 1) {
+              skipped += 1
+              return
+            }
+            let saved = try decodePayload(Workout.self, row, 0)
+            let incoming = try decodePayload(Workout.self, row, 1)
+            guard try matches(saved, incoming) else {
+              throw DatabaseError(errorDescription: "A different workout already uses this ID.")
+            }
+            skipped += 1
           }
-          skipped += 1
+          try execute(
+            """
+            INSERT INTO main.session SELECT p.* FROM preview.session p
+              WHERE NOT EXISTS (SELECT 1 FROM main.session s WHERE s.id=p.id);
+            INSERT OR IGNORE INTO main.liftAlias SELECT * FROM preview.liftAlias;
+            INSERT INTO main.lift SELECT p.* FROM preview.lift p
+              WHERE NOT EXISTS (SELECT 1 FROM main.lift l WHERE l.sessionID=p.sessionID AND l.name=p.name);
+            """)
+          try checkCancellation()
+        } catch {
+          try checkCancellation()
+          throw error
         }
-        try execute(
-          """
-          INSERT INTO main.session SELECT p.* FROM preview.session p
-            WHERE NOT EXISTS (SELECT 1 FROM main.session s WHERE s.id=p.id);
-          INSERT OR IGNORE INTO main.liftAlias SELECT * FROM preview.liftAlias;
-          INSERT INTO main.lift SELECT p.* FROM preview.lift p
-            WHERE NOT EXISTS (SELECT 1 FROM main.lift l WHERE l.sessionID=p.sessionID AND l.name=p.name);
-          """)
-        try Task.checkCancellation()
-      } catch {
-        try Task.checkCancellation()
-        throw error
       }
     }
     return skipped
   }
 
   func delete(_ id: String) throws {
-    try query("DELETE FROM session WHERE id=?", [id])
+    try query("DELETE FROM session WHERE id=?", [.text(id)])
   }
 
   func latest() throws -> SessionRow? {
     try sessionRows("ORDER BY ended DESC,id DESC LIMIT 1", []).first
   }
 
-  func page(after cursor: SessionRow? = nil, matching search: String = "") throws -> [SessionRow] {
-    var conditions = [String]()
-    var args = [String]()
-    if let cursor {
-      conditions.append("(ended,id) < (?,?)")
-      args += [String(cursor.end.timeIntervalSince1970), cursor.id]
+  func ended(of id: String) throws -> Date? {
+    var result: Date?
+    try query("SELECT ended FROM session WHERE id=?", [.text(id)]) { row in
+      result = Date(timeIntervalSince1970: sqlite3_column_double(row, 0))
     }
-    let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !term.isEmpty {
-      conditions.append(
-        """
-        (instr(lower(session.name),lower(?)) > 0 OR EXISTS (
-          SELECT 1 FROM lift WHERE sessionID=session.id AND instr(lower(lift.name),lower(?)) > 0
-        ) OR EXISTS (
-          SELECT 1 FROM liftAlias WHERE sessionID=session.id AND instr(lower(liftAlias.name),lower(?)) > 0
-        ))
-        """)
-      args += [term, term, term]
-    }
-    let filter = conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
-    if !term.isEmpty {
-      sqlite3_progress_handler(connection, 4000, { _ in Task.isCancelled ? 1 : 0 }, nil)
-    }
-    defer { if !term.isEmpty { sqlite3_progress_handler(connection, 0, nil, nil) } }
-    return try sessionRows("\(filter) ORDER BY ended DESC,id DESC LIMIT 40", args)
+    return result
   }
 
-  private func sessionRows(_ clause: String, _ args: [String]) throws -> [SessionRow] {
+  func page(afterID: String, matching search: String = "") throws -> [SessionRow]? {
+    try withReadSnapshot {
+      guard let end = try ended(of: afterID) else { return nil }
+      let cursor = SessionRow(id: afterID, name: "", end: end, exercises: 0, sets: 0)
+      return try page(after: cursor, matching: search)
+    }
+  }
+
+  private static func placeholders(_ count: Int) -> String {
+    Array(repeating: "?", count: count).joined(separator: ",")
+  }
+
+  private func matchingNames(in table: String, term: String) throws -> ([String], Int64) {
+    var names = [String]()
+    var total: Int64 = 0
+    let countColumn = table == "liftSummary" ? "sessions" : "count"
+    try query(
+      "SELECT name,\(countColumn) FROM \(table) WHERE instr(lower(name),lower(?)) > 0",
+      [.text(term)]
+    ) { row in
+      names.append(text(row))
+      total += sqlite3_column_int64(row, 1)
+    }
+    return (names, total)
+  }
+
+  func page(after cursor: SessionRow? = nil, matching search: String = "") throws -> [SessionRow] {
+    var conditions = [String]()
+    var args = [BindValue]()
+    if let cursor {
+      conditions.append("(ended,id) < (?,?)")
+      args += [.real(cursor.end.timeIntervalSince1970), .text(cursor.id)]
+    }
+    let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
+    if term.isEmpty {
+      let filter = conditions.isEmpty ? "" : "WHERE " + conditions.joined(separator: " AND ")
+      return try sessionRows("\(filter) ORDER BY ended DESC,id DESC LIMIT 40", args)
+    }
+    return try withReadSnapshot {
+      try withCancellationHandler {
+        let (routines, routineTotal) = try matchingNames(in: "routineSummary", term: term)
+        let (lifts, liftTotal) = try matchingNames(in: "liftSummary", term: term)
+        let (aliases, aliasTotal) = try matchingNames(in: "aliasSummary", term: term)
+        if routines.isEmpty && lifts.isEmpty && aliases.isEmpty {
+          return []
+        }
+        let matchCount = routines.count + lifts.count + aliases.count
+        if matchCount > 400 {
+          conditions.append(
+            """
+            (instr(lower(session.name),lower(?)) > 0 OR EXISTS (
+              SELECT 1 FROM lift WHERE sessionID=session.id AND instr(lower(lift.name),lower(?)) > 0
+            ) OR EXISTS (
+              SELECT 1 FROM liftAlias WHERE sessionID=session.id AND instr(lower(liftAlias.name),lower(?)) > 0
+            ))
+            """)
+          args += [.text(term), .text(term), .text(term)]
+          let filter = "WHERE " + conditions.joined(separator: " AND ")
+          return try sessionRows("\(filter) ORDER BY ended DESC,id DESC LIMIT 40", args)
+        }
+        let estimate = routineTotal + liftTotal + aliasTotal
+        if estimate <= 200 {
+          var unionParts = [String]()
+          var unionArgs = [BindValue]()
+          if !routines.isEmpty {
+            unionParts.append("SELECT id AS sessionID FROM session WHERE name IN (\(Self.placeholders(routines.count)))")
+            unionArgs += routines.map(BindValue.text)
+          }
+          if !lifts.isEmpty {
+            unionParts.append("SELECT sessionID FROM lift WHERE name IN (\(Self.placeholders(lifts.count)))")
+            unionArgs += lifts.map(BindValue.text)
+          }
+          if !aliases.isEmpty {
+            unionParts.append("SELECT sessionID FROM liftAlias WHERE name IN (\(Self.placeholders(aliases.count)))")
+            unionArgs += aliases.map(BindValue.text)
+          }
+          conditions.append("session.id IN (\(unionParts.joined(separator: " UNION ")))")
+          args += unionArgs
+          let filter = "WHERE " + conditions.joined(separator: " AND ")
+          return try sessionRows(
+            "\(filter) ORDER BY ended DESC,id DESC LIMIT 40", args, cache: false)
+        }
+        var clauses = [String]()
+        var searchArgs = [BindValue]()
+        if !routines.isEmpty {
+          clauses.append("session.name IN (\(Self.placeholders(routines.count)))")
+          searchArgs += routines.map(BindValue.text)
+        }
+        if !lifts.isEmpty {
+          clauses.append(
+            "EXISTS (SELECT 1 FROM lift WHERE sessionID=session.id AND name IN (\(Self.placeholders(lifts.count))))")
+          searchArgs += lifts.map(BindValue.text)
+        }
+        if !aliases.isEmpty {
+          clauses.append(
+            "EXISTS (SELECT 1 FROM liftAlias WHERE sessionID=session.id AND name IN (\(Self.placeholders(aliases.count))))")
+          searchArgs += aliases.map(BindValue.text)
+        }
+        conditions.append("(" + clauses.joined(separator: " OR ") + ")")
+        args += searchArgs
+        let filter = "WHERE " + conditions.joined(separator: " AND ")
+        return try sessionRows("\(filter) ORDER BY ended DESC,id DESC LIMIT 40", args, cache: false)
+      }
+    }
+  }
+
+  private func sessionRows(
+    _ clause: String, _ args: [BindValue], cache: Bool = true
+  ) throws -> [SessionRow] {
     var rows = [SessionRow]()
-    try query("SELECT id,name,ended,exercises,sets FROM session \(clause)", args) { r in
+    try query("SELECT id,name,ended,exercises,sets FROM session \(clause)", args, cache: cache) { r in
       rows.append(
         SessionRow(
           id: text(r), name: text(r, 1),
@@ -269,7 +604,24 @@ final class Database {
   func sessions(in interval: DateInterval) throws -> [SessionRow] {
     try sessionRows(
       "WHERE ended>=? AND ended<?",
-      [String(interval.start.timeIntervalSince1970), String(interval.end.timeIntervalSince1970)])
+      [.real(interval.start.timeIntervalSince1970), .real(interval.end.timeIntervalSince1970)])
+  }
+
+  func sessionBounds(ids: [UUID]) throws -> [UUID: (started: Date, ended: Date)] {
+    guard !ids.isEmpty else { return [:] }
+    return try withReadSnapshot {
+      var bounds = [UUID: (started: Date, ended: Date)]()
+      for id in Set(ids) {
+        try checkCancellation()
+        try query("SELECT payload FROM session WHERE id=?", [.text(id.uuidString)]) { row in
+          let workout = try decodePayload(Workout.self, row)
+          if let end = workout.ended {
+            bounds[id] = (started: workout.started, ended: end)
+          }
+        }
+      }
+      return bounds
+    }
   }
 
   func workout(id: String? = nil, routine: String? = nil, lift: String? = nil) throws -> Workout? {
@@ -289,30 +641,34 @@ final class Database {
       return nil
     }
     var result: Workout?
-    try query(sql, [argument]) {
-      result = try JSONDecoder().decode(Workout.self, from: payload($0))
+    try query(sql, [.text(argument)]) {
+      result = try decodePayload(Workout.self, $0)
     }
     return result
   }
 
   func previous(routine: String, lifts: Set<String>) throws -> (Workout?, [String: PreviousSets]) {
-    try execute("BEGIN")
-    defer { try? execute("ROLLBACK") }
-    let last = try workout(routine: routine)
-    var grouped = [String: [String]]()
-    for lift in lifts {
-      try Task.checkCancellation()
-      try query("SELECT sessionID FROM lift WHERE name=? ORDER BY ended DESC LIMIT 1", [lift]) {
-        grouped[text($0), default: []].append(lift)
+    try withReadSnapshot {
+      let last = try workout(routine: routine)
+      var grouped = [String: [String]]()
+      for lift in lifts {
+        try checkCancellation()
+        try query(
+          "SELECT sessionID FROM lift WHERE name=? ORDER BY ended DESC LIMIT 1", [.text(lift)]
+        ) {
+          grouped[text($0), default: []].append(lift)
+        }
       }
+      var results = [String: PreviousSets]()
+      for (id, keys) in grouped {
+        try checkCancellation()
+        guard let session = try (id == last?.id.uuidString ? last : workout(id: id)) else {
+          continue
+        }
+        for key in keys { results[key] = PreviousSets(session: session, key: key) }
+      }
+      return (last, results)
     }
-    var results = [String: PreviousSets]()
-    for (id, keys) in grouped {
-      try Task.checkCancellation()
-      guard let session = try (id == last?.id.uuidString ? last : workout(id: id)) else { continue }
-      for key in keys { results[key] = PreviousSets(session: session, key: key) }
-    }
-    return (last, results)
   }
 
   func totals() throws -> [String: Int] {
@@ -323,10 +679,10 @@ final class Database {
     return counts
   }
 
-  func series(name: String, since: Date, reps: Bool, buckets: Int = 130) throws -> [LiftPoint] {
-    try execute("BEGIN")
-    defer { try? execute("ROLLBACK") }
-    let args = [name, String(since.timeIntervalSince1970)]
+  private func seriesPoints(
+    name: String, since: Date, reps: Bool, buckets: Int
+  ) throws -> [LiftPoint] {
+    let args: [BindValue] = [.text(name), .real(since.timeIntervalSince1970)]
     let filter = "FROM lift WHERE name=? AND ended>=?"
     var start = 0.0
     var end = 0.0
@@ -357,7 +713,7 @@ final class Database {
     }
     let field = reps ? "reps" : "weight"
     try query("SELECT ended,MAX(\(field)) \(filter) GROUP BY ended ORDER BY ended", args) { r in
-      try Task.checkCancellation()
+      try checkCancellation()
       let time = sqlite3_column_double(r, 0)
       let index = Int((time - start) / max(end - start, 1) * Double(buckets - 1))
       let point = LiftPoint(
@@ -377,6 +733,33 @@ final class Database {
     if let last { append(last) }
     return result
   }
+
+  func series(name: String, since: Date, reps: Bool, buckets: Int = 130) throws -> [LiftPoint] {
+    try withReadSnapshot {
+      try withCancellationHandler {
+        try seriesPoints(name: name, since: since, reps: reps, buckets: buckets)
+      }
+    }
+  }
+
+  func seriesWithFallback(
+    name: String, since: Date, preferReps: Bool?, buckets: Int = 130
+  ) throws -> (points: [LiftPoint], isReps: Bool) {
+    try withReadSnapshot {
+      try withCancellationHandler {
+        if let preferReps {
+          let points = try seriesPoints(name: name, since: since, reps: preferReps, buckets: buckets)
+          return (points, preferReps)
+        }
+        let weightPoints = try seriesPoints(name: name, since: since, reps: false, buckets: buckets)
+        if !weightPoints.isEmpty && weightPoints.allSatisfy({ $0.value == 0 }) {
+          let repPoints = try seriesPoints(name: name, since: since, reps: true, buckets: buckets)
+          return (repPoints, true)
+        }
+        return (weightPoints, false)
+      }
+    }
+  }
 }
 
 struct LiftSummary: Codable, Sendable {
@@ -390,19 +773,49 @@ struct LiftSummary: Codable, Sendable {
 extension Database {
   func summary(matching search: String = "", offset: Int? = nil) throws -> [LiftSummary] {
     var records = [LiftSummary]()
-    var sql = "SELECT name,SUM(sets),COUNT(*),MAX(weight),MAX(reps) FROM lift"
-    var args = [String]()
+    var sql = "SELECT name,sets,sessions,bestKg,bestReps FROM liftSummary"
+    var args = [BindValue]()
     if !search.isEmpty {
       sql += " WHERE instr(lower(name),lower(?)) > 0"
-      args.append(search)
+      args.append(.text(search))
     }
-    sql += " GROUP BY name ORDER BY name"
+    sql += " ORDER BY name"
     if let offset {
       sql += " LIMIT 25 OFFSET ?"
-      args.append(String(offset))
+      args.append(.int(Int64(offset)))
     }
-    try query(sql, args) {
-      row in
+    try query(sql, args) { row in
+      records.append(
+        LiftSummary(
+          exercise: text(row), sets: Int(sqlite3_column_int64(row, 1)),
+          sessions: Int(sqlite3_column_int64(row, 2)), bestKg: sqlite3_column_double(row, 3),
+          bestReps: Int(sqlite3_column_int64(row, 4))))
+    }
+    return records
+  }
+
+  func summary(
+    matching search: String = "", after: String?, limit: Int? = 25
+  ) throws -> [LiftSummary] {
+    var records = [LiftSummary]()
+    var conditions = [String]()
+    var args = [BindValue]()
+    if let after {
+      conditions.append("name > ?")
+      args.append(.text(after))
+    }
+    if !search.isEmpty {
+      conditions.append("instr(lower(name),lower(?)) > 0")
+      args.append(.text(search))
+    }
+    var sql = "SELECT name,sets,sessions,bestKg,bestReps FROM liftSummary"
+    if !conditions.isEmpty { sql += " WHERE " + conditions.joined(separator: " AND ") }
+    sql += " ORDER BY name"
+    if let limit {
+      sql += " LIMIT ?"
+      args.append(.int(Int64(limit)))
+    }
+    try query(sql, args) { row in
       records.append(
         LiftSummary(
           exercise: text(row), sets: Int(sqlite3_column_int64(row, 1)),
