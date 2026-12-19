@@ -69,6 +69,7 @@ import SwiftUI
 }
 
 struct HealthSettings: View {
+  let rowBackground: Color
   @Environment(Store.self) private var store
   @Environment(HealthExport.self) private var health
 
@@ -97,6 +98,7 @@ struct HealthSettings: View {
           "Saves new strength workouts with start and end times only. Move never reads Health data. Deleting a workout in Move keeps its Health copy. Turning this off clears pending exports."
         )
       }
+      .listRowBackground(rowBackground)
     }
   }
 }

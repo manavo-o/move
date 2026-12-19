@@ -1,15 +1,6 @@
 import AlarmKit
 import SwiftUI
 
-extension Color {
-  static let ember = Color(
-    uiColor: UIColor { traits in
-      traits.userInterfaceStyle == .dark
-        ? UIColor(red: 1, green: 0.47, blue: 0.23, alpha: 1)
-        : UIColor(red: 0.76, green: 0.24, blue: 0.04, alpha: 1)
-    })
-}
-
 @main struct MoveApp: App {
   @AppStorage("followSystemAppearance") private var followSystemAppearance = false
   @State private var health = HealthExport()
@@ -83,7 +74,7 @@ private struct JournalView: View {
       Tab("History", systemImage: "calendar") { History() }
       Tab("Progress", systemImage: "chart.xyaxis.line") { Progress() }
     }
-    .tabViewBottomAccessory(isEnabled: store.journal.active != nil || savedWorkout) {
+    .tabViewBottomAccessory(isEnabled: (store.journal.active != nil && !store.presenting) || savedWorkout) {
       if let workout = store.journal.active {
         Button {
           store.presenting = true
@@ -295,8 +286,6 @@ private struct SummitBackground: ViewModifier {
   func body(content: Content) -> some View {
     content
       .scrollContentBackground(.hidden)
-      .toolbarBackground(Color.black, for: .navigationBar)
-      .toolbarBackgroundVisibility(skyOffset > 8 ? .visible : .hidden, for: .navigationBar)
       .background {
         Color.black.overlay(alignment: .top) {
           SummitSky(progress: progress, compact: compact)
@@ -318,6 +307,7 @@ struct Today: View {
   @Environment(Store.self) private var store
   @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(\.scenePhase) private var scenePhase
+  @State private var todayDate = Date.now
   @State private var settings = false
   @State private var alarmAccess = AlarmManager.shared.authorizationState
   @AppStorage("dismissedSilentRestNotice") private var dismissedSilentRest = false
@@ -339,12 +329,12 @@ struct Today: View {
         Section {
           TimelineView(.periodic(from: .now, by: 60)) { time in
             let next = journal.scheduledWorkout(from: time.date, sessions: workouts)
-            if let featured = journal.active ?? next?.workout ?? fallback {
-              ScheduleCard(content: feature(featured, scheduled: next?.date)) {
-                editingSchedule = true
-              }
-            } else {
-              feature(nil, scheduled: nil)
+            let featured = journal.active ?? next?.workout ?? fallback
+            let state = heroState(featured, scheduled: next?.date)
+            ScheduleCard(state: state, allowsMenu: featured != nil) {
+              store.start(featured ?? .routine("Workout", []))
+            } edit: {
+              editingSchedule = true
             }
           }
           .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
@@ -373,12 +363,12 @@ struct Today: View {
                     .font(.subheadline).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 }
-                .offset(x: revealedRoutine == routine.id ? (typeSize.isAccessibilitySize ? 82 : 14) : 0)
+                .padding(.leading, revealedRoutine == routine.id && !typeSize.isAccessibilitySize ? 28 : 0)
                 Spacer()
                 Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.tertiary)
                   .opacity(revealedRoutine == routine.id ? 0 : 1)
                   .accessibilityHidden(true)
-              }.padding(.leading, typeSize.isAccessibilitySize ? 0 : 14).contentShape(Rectangle())
+              }.contentShape(Rectangle())
             }
             .buttonStyle(RoutineButtonStyle())
             .listRowSeparator(.hidden)
@@ -390,8 +380,22 @@ struct Today: View {
             }
             .contextMenu { scheduleAction }
           }
-          Button("New Routine", systemImage: "plus") { draft = .routine("", []) }
-            .listRowSeparator(.hidden)
+          Button { draft = .routine("", []) } label: {
+            HStack(spacing: 14) {
+              if !typeSize.isAccessibilitySize {
+                Image(systemName: "plus").font(.title3.weight(.semibold))
+                  .frame(width: 42, height: 42)
+                  .background(Color.ember.opacity(0.1), in: .rect(cornerRadius: 13))
+                  .foregroundStyle(Color.ember).accessibilityHidden(true)
+              }
+              Text("New Routine").font(.headline).foregroundStyle(Color.ember)
+              Spacer()
+            }.contentShape(Rectangle())
+          }
+            .buttonStyle(.plain)
+            .listRowSeparator(.visible, edges: .top)
+            .listRowSeparatorTint(.white.opacity(0.08))
+            .listRowSeparator(.hidden, edges: .bottom)
         } header: {
           let header =
             typeSize.isAccessibilitySize
@@ -445,12 +449,17 @@ struct Today: View {
         progress: min(1, CGFloat(workouts.count) / CGFloat(max(1, journal.goal))), compact: compact))
       .environment(\.colorScheme, .dark)
       .toolbarColorScheme(.dark, for: .navigationBar)
-      .toolbarColorScheme(.dark, for: .tabBar)
-      .scrollEdgeEffectStyle(.hard, for: .bottom)
+      .scrollEdgeEffectHidden(true, for: .bottom)
       .scrollIndicators(.hidden, axes: .vertical)
       .listSectionSpacing(10)
       .onChange(of: scenePhase) {
-        if scenePhase == .active { alarmAccess = AlarmManager.shared.authorizationState }
+        if scenePhase == .active {
+          todayDate = .now
+          alarmAccess = AlarmManager.shared.authorizationState
+        }
+      }
+      .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+        todayDate = .now
       }
       .onChange(of: alarmAccess, initial: true) {
         if alarmAccess == .authorized { dismissedSilentRest = false }
@@ -470,13 +479,27 @@ struct Today: View {
           store.journal.schedule = $0.isEmpty ? nil : $0
         }
       }
-      .navigationTitle("Today")
-      .toolbarTitleDisplayMode(.inlineLarge)
-      .navigationSubtitle(Date.now.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
+      .toolbarTitleDisplayMode(.inline)
       .toolbar {
+        ToolbarItem(placement: .topBarLeading) {
+          ViewThatFits(in: .horizontal) {
+            todayTitle(
+              font: .largeTitle.bold(),
+              format: .dateTime.weekday(.wide).month(.abbreviated).day())
+            todayTitle(
+              font: .title.bold(),
+              format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
+            todayTitle(font: .title2.bold(), format: .dateTime.month(.abbreviated).day())
+          }
+          .frame(width: 220, alignment: .leading)
+          .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+          .accessibilityElement(children: .combine)
+          .accessibilityAddTraits(.isHeader)
+        }
+        .sharedBackgroundVisibility(.hidden)
         ToolbarItemGroup(placement: .topBarTrailing) {
           Button("Settings", systemImage: "gearshape") { settings = true }
-          if !journal.routines.isEmpty && journal.active == nil {
+          if !journal.routines.isEmpty && (journal.active == nil || store.presenting) {
             Button("Empty Workout", systemImage: "plus") { store.start(.routine("Workout", [])) }
           }
         }
@@ -493,7 +516,7 @@ struct Today: View {
       } message: { routine in
         Text("Delete \(routine.name)? Completed workouts will stay in History.")
       }
-      .fullScreenCover(isPresented: $settings) { SettingsView() }
+      .sheet(isPresented: $settings) { SettingsView() }
       .sheet(item: $draft, onDismiss: store.presentPendingWorkout) { RoutineSheet(original: $0) }
       .sheet(isPresented: $importing, onDismiss: store.presentPendingWorkout) { ImportView() }
     }
@@ -503,112 +526,186 @@ struct Today: View {
     Button("Edit Schedule", systemImage: "calendar") { editingSchedule = true }
   }
 
-  private func feature(_ featured: Workout?, scheduled: Date?) -> some View {
+  private func todayTitle(font: Font, format: Date.FormatStyle) -> some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Text("Today").font(font).foregroundStyle(.primary)
+      Text(todayDate.formatted(format))
+        .font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+    }
+    .lineLimit(1)
+    .fixedSize()
+  }
+
+  private func heroState(_ featured: Workout?, scheduled: Date?) -> HeroState {
     let active = journal.active != nil
-    let action = active ? "Resume" : featured == nil ? "Empty Workout" : "Start Workout"
-    return VStack(spacing: 5) {
-      Group {
-        if active {
-          Text("In Progress")
-        } else if featured == nil {
-          Text("Get Started")
-        } else if let scheduled {
-          let format = Calendar.current.isDateInToday(scheduled)
-            ? Date.FormatStyle.dateTime.weekday(.wide) : .dateTime.weekday(.abbreviated).month(.abbreviated).day()
-          Text("Up Next · \(scheduled.formatted(format))")
+    let eyebrow: String
+    if active {
+      eyebrow = "In Progress"
+    } else if featured == nil {
+      eyebrow = "Get Started"
+    } else if let scheduled {
+      let format = Calendar.current.isDateInToday(scheduled)
+        ? Date.FormatStyle.dateTime.weekday(.wide)
+        : .dateTime.weekday(.abbreviated).month(.abbreviated).day()
+      eyebrow = "Up Next · \(scheduled.formatted(format))"
+    } else {
+      eyebrow = "Up Next"
+    }
+    let title = featured?.name ?? (store.latest == nil ? "First workout" : "New workout")
+    let detail: String
+    var secondary: String?
+    if let featured {
+      if active && featured.setCount == 0 {
+        detail = "Add your first exercise."
+      } else if active {
+        if let next = featured.exercises.first(where: { $0.sets.contains { !$0.done } }) {
+          detail = "Next · \(next.name)"
         } else {
-          Text("Up Next")
+          detail = "Ready to finish"
         }
-      }.font(.subheadline.bold()).tracking(0.6).foregroundStyle(Color(red: 1, green: 0.76, blue: 0.54))
-      Text(featured?.name ?? (store.latest == nil ? "First workout" : "New workout"))
+        let unit = featured.setCount == 1 ? "set" : "sets"
+        secondary = "\(featured.completedCount) of \(featured.setCount) \(unit) done"
+      } else {
+        detail = summary(featured)
+      }
+    } else {
+      detail = "Add exercises as you go, or build a routine below."
+    }
+    let action = active ? "Resume" : featured == nil ? "Empty Workout" : "Start Workout"
+    let buttonTitle = typeSize >= .accessibility2 && !active ? "Start" : action
+    return HeroState(
+      eyebrow: eyebrow, title: title, detail: detail, secondary: secondary,
+      action: action, buttonTitle: buttonTitle, compact: compact)
+  }
+}
+
+private struct HeroState: Equatable {
+  let eyebrow: String
+  let title: String
+  let detail: String
+  let secondary: String?
+  let action: String
+  let buttonTitle: String
+  let compact: Bool
+}
+
+@Observable private final class HeroModel {
+  var state: HeroState
+  var start: () -> Void
+
+  init(state: HeroState, start: @escaping () -> Void) {
+    self.state = state
+    self.start = start
+  }
+}
+
+private struct HeroView: View {
+  @Environment(\.dynamicTypeSize) private var typeSize
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  let model: HeroModel
+
+  var body: some View {
+    let state = model.state
+    let crossfade = reduceMotion ? nil : Animation.smooth(duration: 0.24)
+    VStack(spacing: 5) {
+      Text(state.eyebrow)
+        .font(.subheadline.bold()).tracking(0.6)
+        .foregroundStyle(Color(red: 1, green: 0.76, blue: 0.54))
+        .contentTransition(.opacity)
+        .animation(crossfade, value: state.eyebrow)
+      Text(state.title)
         .font(.system(.largeTitle, design: .rounded, weight: .bold))
         .lineLimit(typeSize.isAccessibilitySize ? nil : 2).minimumScaleFactor(0.8)
-      Group {
-        if let featured {
-          if active && featured.setCount == 0 {
-            Text("Add your first exercise.")
-          } else if active {
-            if let next = featured.exercises.first(where: { $0.sets.contains { !$0.done } }) {
-              Text("Next · \(next.name)").lineLimit(2)
-            } else {
-              Text("Ready to finish")
-            }
-            let unit = featured.setCount == 1 ? "set" : "sets"
-            Text("\(featured.completedCount) of \(featured.setCount) \(unit) done")
-          } else {
-            Text(summary(featured))
-          }
-        } else {
-          Text("Add exercises as you go, or build a routine below.")
-        }
-      }.font(.subheadline).foregroundStyle(.white.opacity(0.8))
+        .contentTransition(.opacity)
+        .animation(crossfade, value: state.title)
+      VStack(spacing: 2) {
+        Text(state.detail)
+          .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+          .contentTransition(.opacity)
+          .animation(crossfade, value: state.detail)
+        Text(state.secondary ?? " ")
+          .opacity(state.secondary == nil ? 0 : 1)
+          .contentTransition(.opacity)
+          .accessibilityHidden(state.secondary == nil)
+          .animation(crossfade, value: state.secondary)
+      }
+      .font(.subheadline).foregroundStyle(.white.opacity(0.8))
       Button {
-        store.start(featured ?? .routine("Workout", []))
+        model.start()
       } label: {
-        Label(typeSize >= .accessibility2 && !active ? "Start" : action, systemImage: "play.fill")
+        Label(state.buttonTitle, systemImage: "play.fill")
           .font(.headline).lineLimit(1).minimumScaleFactor(0.75)
-          .accessibilityLabel(action)
-      }.buttonStyle(.borderedProminent).controlSize(.large).tint(.white).foregroundStyle(.black)
-        .padding(.top, typeSize.isAccessibilitySize ? 2 : 12)
+          .contentTransition(.opacity)
+          .frame(minWidth: typeSize.isAccessibilitySize ? nil : 152)
+          .animation(crossfade, value: state.buttonTitle)
+      }
+      .buttonStyle(.borderedProminent).controlSize(.large).tint(.white).foregroundStyle(.black)
+      .accessibilityLabel(state.action)
+      .padding(.top, typeSize.isAccessibilitySize ? 2 : 12)
     }
     .foregroundStyle(.white)
     .multilineTextAlignment(.center)
     .padding(.horizontal, 12).padding(.bottom, 6)
     .frame(maxWidth: .infinity)
-    .padding(.top, compact ? 38 : 122)
+    .padding(.top, state.compact ? 38 : 122)
   }
 }
 
-private struct ScheduleCard<Content: View>: UIViewRepresentable {
-  let content: Content
+private struct ScheduleCard: UIViewControllerRepresentable {
+  let state: HeroState
+  let allowsMenu: Bool
+  let start: () -> Void
   let edit: () -> Void
 
-  private var configuration: UIHostingConfiguration<Content, EmptyView> {
-    UIHostingConfiguration { content }.margins(.all, 0)
+  func makeCoordinator() -> Coordinator {
+    Coordinator(model: HeroModel(state: state, start: start), allowsMenu: allowsMenu, edit: edit)
   }
 
-  func makeCoordinator() -> Coordinator { Coordinator(edit: edit) }
-
-  func makeUIView(context: Context) -> UIView {
-    let view = UIView()
-    let hosted = configuration.makeContentView()
-    hosted.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(hosted)
-    NSLayoutConstraint.activate([
-      hosted.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-      hosted.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-      hosted.topAnchor.constraint(equalTo: view.topAnchor),
-      hosted.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-    ])
-    context.coordinator.hosted = hosted
-    view.addInteraction(UIContextMenuInteraction(delegate: context.coordinator))
-    return view
+  func makeUIViewController(context: Context) -> UIHostingController<HeroView> {
+    let controller = UIHostingController(rootView: HeroView(model: context.coordinator.model))
+    controller.overrideUserInterfaceStyle = .dark
+    controller.safeAreaRegions = []
+    controller.view.backgroundColor = .clear
+    controller.view.addInteraction(UIContextMenuInteraction(delegate: context.coordinator))
+    return controller
   }
 
-  func updateUIView(_ view: UIView, context: Context) {
-    context.coordinator.hosted?.configuration = configuration
+  func updateUIViewController(_ controller: UIHostingController<HeroView>, context: Context) {
+    controller.overrideUserInterfaceStyle = .dark
+    if context.coordinator.model.state != state {
+      withTransaction(context.transaction) {
+        context.coordinator.model.state = state
+      }
+    }
+    context.coordinator.model.start = start
+    context.coordinator.allowsMenu = allowsMenu
     context.coordinator.edit = edit
   }
 
   func sizeThatFits(
-    _ proposal: ProposedViewSize, uiView: UIView, context: Context
+    _ proposal: ProposedViewSize, uiViewController controller: UIHostingController<HeroView>,
+    context: Context
   ) -> CGSize? {
     guard let width = proposal.width else { return nil }
-    return uiView.systemLayoutSizeFitting(
-      CGSize(width: width, height: 0), withHorizontalFittingPriority: .required,
-      verticalFittingPriority: .fittingSizeLevel)
+    return controller.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
   }
 
   final class Coordinator: NSObject, UIContextMenuInteractionDelegate {
-    weak var hosted: (UIView & UIContentView)?
+    let model: HeroModel
+    var allowsMenu: Bool
     var edit: () -> Void
 
-    init(edit: @escaping () -> Void) { self.edit = edit }
+    init(model: HeroModel, allowsMenu: Bool, edit: @escaping () -> Void) {
+      self.model = model
+      self.allowsMenu = allowsMenu
+      self.edit = edit
+    }
 
     func contextMenuInteraction(
       _ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint
     ) -> UIContextMenuConfiguration? {
-      UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [edit] _ in
+      guard allowsMenu else { return nil }
+      return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [edit] _ in
         let action = UIAction(title: "Edit Schedule", image: UIImage(systemName: "calendar")) { _ in
           edit()
         }
@@ -798,6 +895,7 @@ struct Week: View {
 }
 
 struct SettingsView: View {
+  @Environment(\.colorScheme) private var colorScheme
   @AppStorage("followSystemAppearance") private var followSystemAppearance = false
   @State private var alarmAccess = AlarmManager.shared.authorizationState
   @AppStorage("haptics") private var haptics = true
@@ -805,47 +903,68 @@ struct SettingsView: View {
   @Environment(\.dismiss) var dismiss
   var body: some View {
     @Bindable var model = store
+    let dark = colorScheme == .dark || !followSystemAppearance
+    let canvas = dark ? Color.black : Color(uiColor: .systemGroupedBackground)
+    let card = dark ? Color(white: 0.085) : Color(uiColor: .secondarySystemGroupedBackground)
     NavigationStack {
       Form {
-        Toggle("Workout Haptics", isOn: $haptics)
-        Stepper(
-          "Weekly goal: \(store.journal.goal) workouts", value: $model.journal.goal, in: 1...14)
-        Picker("Weight", selection: $model.journal.pounds) {
-          Text("Pounds").tag(true)
-          Text("Kilograms").tag(false)
-        }
-        Picker("Rest Timer", selection: $model.journal.rest) {
-          Text("Off").tag(0)
-          ForEach([30, 45, 60, 90, 120, 180, 240, 300], id: \.self) {
-            Text("\($0) seconds").tag($0)
+        Section("Workout") {
+          Toggle("Workout Haptics", isOn: $haptics)
+          Stepper(
+            "Weekly Goal: \(store.journal.goal) workouts", value: $model.journal.goal, in: 1...14)
+          Picker("Weight", selection: $model.journal.pounds) {
+            Text("Pounds").tag(true)
+            Text("Kilograms").tag(false)
+          }
+          Picker("Rest Timer", selection: $model.journal.rest) {
+            Text("Off").tag(0)
+            ForEach([30, 45, 60, 90, 120, 180, 240, 300], id: \.self) {
+              Text("\($0) seconds").tag($0)
+            }
+          }
+          if store.journal.rest > 0, alarmAccess == .denied,
+            let settings = URL(string: UIApplication.openSettingsURLString)
+          {
+            Link(destination: settings) {
+              Label("Enable Alarms in Settings", systemImage: "bell.slash")
+            }
           }
         }
-        if store.journal.rest > 0, alarmAccess == .denied,
-          let settings = URL(string: UIApplication.openSettingsURLString)
-        {
-          Link(destination: settings) {
-            Label("Enable Alarms in Settings", systemImage: "bell.slash")
+        .listRowBackground(card)
+        Section("Companion") {
+          NavigationLink {
+            CompanionView()
+          } label: {
+            Label("MCP Companion", systemImage: "desktopcomputer")
           }
         }
-        NavigationLink {
-          CompanionView()
-        } label: {
-          Label("MCP Companion", systemImage: "desktopcomputer")
-        }
+        .listRowBackground(card)
         Section {
           Toggle("Use System Appearance", isOn: $followSystemAppearance)
+        } header: {
+          Text("Appearance")
         } footer: {
           Text("Today keeps its night sky. Other screens use dark mode unless you follow your iPhone’s appearance.")
         }
-        SummaryExport()
-        HealthSettings()
+        .listRowBackground(card)
+        SummaryExport(rowBackground: card)
+        HealthSettings(rowBackground: card)
       }
+      .scrollContentBackground(.hidden)
+      .background(canvas)
       .task {
         for await access in AlarmManager.shared.authorizationUpdates { alarmAccess = access }
       }
       .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
-        .toolbar { Button("Done") { dismiss() } }
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Done", systemImage: "xmark") { dismiss() }.tint(.primary)
+        }
+      }
     }
+    .presentationDetents([.large])
+    .presentationDragIndicator(.visible)
+    .presentationBackground(canvas)
   }
 }
 

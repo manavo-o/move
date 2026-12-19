@@ -18,6 +18,7 @@ struct SummaryDocument: FileDocument {
 }
 
 struct SummaryExport: View {
+  let rowBackground: Color
   @Environment(Store.self) var store
   @State private var document: SummaryDocument?
   @State private var exporting = false
@@ -53,5 +54,6 @@ struct SummaryExport: View {
         "Saves exercise names, set and session counts, best weights in kg, and best reps or seconds to a JSON file. You can use it with the optional desktop MCP companion."
       )
     }
+    .listRowBackground(rowBackground)
   }
 }

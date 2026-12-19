@@ -3,78 +3,298 @@ import AlarmKit
 import SwiftUI
 import WidgetKit
 
-private extension AlarmPresentationState {
-  var phase: RestTimer.Phase {
+private enum RestDisplay {
+  case running(AlarmPresentationState.Mode.Countdown)
+  case paused(AlarmPresentationState.Mode.Paused)
+  case ringing
+
+  init(_ mode: AlarmPresentationState.Mode) {
     switch mode {
-    case .countdown(let countdown): .running(countdown.fireDate)
-    case .paused(let paused):
-      .paused(max(0, paused.totalCountdownDuration - paused.previouslyElapsedDuration))
-    default: .ringing
+    case .countdown(let countdown): self = .running(countdown)
+    case .paused(let paused): self = .paused(paused)
+    default: self = .ringing
     }
   }
 
-  var paused: Bool {
-    if case .paused = mode { return true }
+  var isPaused: Bool {
+    if case .paused = self { return true }
     return false
+  }
+
+  var isRinging: Bool {
+    if case .ringing = self { return true }
+    return false
+  }
+
+  var iconName: String {
+    switch self {
+    case .running: "timer"
+    case .paused: "pause.fill"
+    case .ringing: "bell.fill"
+    }
+  }
+
+  var statusLabel: String {
+    switch self {
+    case .running: "REST"
+    case .paused: "PAUSED"
+    case .ringing: "DONE"
+    }
+  }
+
+  var accessibilityStatus: String {
+    switch self {
+    case .running: "Rest timer"
+    case .paused: "Rest paused"
+    case .ringing: "Rest complete"
+    }
+  }
+
+  var accentColor: Color {
+    switch self {
+    case .running, .ringing: .restEmber
+    case .paused: .green
+    }
+  }
+
+  var timerColor: Color {
+    switch self {
+    case .running, .ringing: .restEmber
+    case .paused: .white.opacity(0.62)
+    }
   }
 }
 
-private struct Controls: View {
-  let state: AlarmPresentationState
+private extension Color {
+  static let restEmber = Color(red: 1, green: 0.47, blue: 0.23)
+}
+
+private struct RestDisplayTime: View {
+  let display: RestDisplay
 
   var body: some View {
-    HStack {
-      Button(intent: ControlRest(.toggle, id: state.alarmID)) {
-        Label(state.paused ? "Resume" : "Pause", systemImage: state.paused ? "play.fill" : "pause.fill")
-          .labelStyle(.iconOnly)
-      }.tint(state.paused ? .green : .orange)
-      if !state.paused {
-        Button("+30s", intent: ControlRest(.extend, id: state.alarmID))
+    Group {
+      switch display {
+      case .running(let countdown):
+        if countdown.fireDate > countdown.startDate {
+          Text(timerInterval: countdown.startDate...countdown.fireDate, countsDown: true)
+        } else {
+          Text("0:00")
+        }
+      case .paused(let paused):
+        let remaining = max(0, paused.totalCountdownDuration - paused.previouslyElapsedDuration)
+        Text(Duration.seconds(remaining.rounded(.up)), format: .time(pattern: .minuteSecond))
+      case .ringing:
+        Text("0:00")
       }
-      Button(intent: ControlRest(.skip, id: state.alarmID)) {
-        Label("Skip", systemImage: "xmark").labelStyle(.iconOnly)
+    }
+    .monospacedDigit()
+    .lineLimit(1)
+    .minimumScaleFactor(0.65)
+  }
+}
+
+private struct RestProgressBar: View {
+  let display: RestDisplay
+
+  var body: some View {
+    switch display {
+    case .running(let countdown):
+      let origin = countdown.startDate.addingTimeInterval(-countdown.previouslyElapsedDuration)
+      if countdown.fireDate > origin {
+        ProgressView(timerInterval: origin...countdown.fireDate, countsDown: true) {
+          EmptyView()
+        } currentValueLabel: {
+          EmptyView()
+        }
+        .progressViewStyle(.linear)
+        .tint(Color.restEmber)
+        .clipShape(Capsule())
+      } else {
+        Capsule().fill(Color.white.opacity(0.14)).frame(height: 4)
       }
-    }.buttonStyle(.bordered).controlSize(.large)
+    case .paused(let paused):
+      let remaining = max(0, paused.totalCountdownDuration - paused.previouslyElapsedDuration)
+      let fraction =
+        paused.totalCountdownDuration > 0
+        ? max(0, min(1, remaining / paused.totalCountdownDuration)) : 0
+      ProgressView(value: fraction)
+        .progressViewStyle(.linear)
+        .tint(.white.opacity(0.45))
+        .clipShape(Capsule())
+    case .ringing:
+      Capsule().fill(Color.white.opacity(0.14)).frame(height: 4)
+    }
+  }
+}
+
+private struct RestControls: View {
+  let alarmID: UUID
+  let display: RestDisplay
+
+  var body: some View {
+    HStack(spacing: 10) {
+      if display.isRinging {
+        Button(intent: ControlRest(.skip, id: alarmID)) {
+          Label("Done", systemImage: "checkmark")
+            .font(.subheadline.weight(.bold))
+            .foregroundStyle(.black)
+            .padding(.horizontal, 20)
+            .frame(minHeight: 44)
+            .background(Color.restEmber, in: Capsule())
+        }
+      } else {
+        Button(intent: ControlRest(.toggle, id: alarmID)) {
+          Image(systemName: display.isPaused ? "play.fill" : "pause.fill")
+            .font(.body.weight(.bold))
+            .foregroundStyle(display.accentColor)
+            .frame(width: 44, height: 44)
+            .background(display.accentColor.opacity(0.24), in: Circle())
+        }
+        .accessibilityLabel(display.isPaused ? "Resume" : "Pause")
+        if !display.isPaused {
+          Button(intent: ControlRest(.extend, id: alarmID)) {
+            Text("+30s")
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(.white)
+              .padding(.horizontal, 15)
+              .frame(minHeight: 44)
+              .background(Color(white: 0.18), in: Capsule())
+          }
+          .accessibilityLabel("Add 30 seconds")
+        }
+        Button(intent: ControlRest(.skip, id: alarmID)) {
+          Image(systemName: "xmark")
+            .font(.subheadline.weight(.bold))
+            .foregroundStyle(.white.opacity(0.9))
+            .frame(width: 44, height: 44)
+            .background(Color(white: 0.18), in: Circle())
+        }
+        .accessibilityLabel("Skip")
+      }
+    }
+    .buttonStyle(.plain)
+  }
+}
+
+private struct RestLockScreenView: View {
+  @Environment(\.dynamicTypeSize) private var typeSize
+  let name: String
+  let alarmID: UUID
+  let display: RestDisplay
+
+  var body: some View {
+    VStack(spacing: 12) {
+      HStack(spacing: 7) {
+        Image(systemName: display.iconName)
+          .font(.caption.weight(.bold))
+          .foregroundStyle(display.accentColor)
+          .accessibilityHidden(true)
+        Text(name)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(.white)
+          .lineLimit(1)
+        Spacer(minLength: 8)
+        Text(display.statusLabel)
+          .font(.caption2.weight(.bold))
+          .tracking(0.8)
+          .foregroundStyle(display.isRinging ? Color.restEmber : .white.opacity(0.55))
+      }
+      if typeSize.isAccessibilitySize {
+        VStack(alignment: .leading, spacing: 10) {
+          RestDisplayTime(display: display)
+            .font(.system(.largeTitle, design: .rounded, weight: .semibold))
+            .foregroundStyle(display.timerColor)
+          RestControls(alarmID: alarmID, display: display)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+      } else {
+        HStack(alignment: .center, spacing: 12) {
+          RestControls(alarmID: alarmID, display: display)
+          Spacer(minLength: 8)
+          RestDisplayTime(display: display)
+            .font(.system(.largeTitle, design: .rounded, weight: .semibold))
+            .foregroundStyle(display.timerColor)
+            .multilineTextAlignment(.trailing)
+        }
+      }
+      RestProgressBar(display: display)
+    }
+    .padding(.horizontal, 18)
+    .padding(.vertical, 16)
+    .environment(\.colorScheme, .dark)
   }
 }
 
 @main struct RestWidget: Widget {
+  private let surface = Color(red: 0.055, green: 0.055, blue: 0.065)
+
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: RestAttributes.self) { context in
-      VStack(alignment: .leading, spacing: 8) {
-        Text(context.attributes.metadata?.name ?? "Rest").font(.headline).lineLimit(1)
-        ViewThatFits {
-          HStack {
-            Controls(state: context.state)
-            Spacer()
-            RestTime(phase: context.state.phase).font(.largeTitle).fixedSize()
-          }
-          VStack(alignment: .leading) {
-            RestTime(phase: context.state.phase).font(.title)
-            Controls(state: context.state)
-          }
-        }
-      }.foregroundStyle(.orange).padding()
+      let display = RestDisplay(context.state.mode)
+      RestLockScreenView(
+        name: context.attributes.metadata?.name ?? "Rest",
+        alarmID: context.state.alarmID,
+        display: display
+      )
+      .activityBackgroundTint(surface)
+      .activitySystemActionForegroundColor(.white)
     } dynamicIsland: { context in
-      DynamicIsland {
+      let display = RestDisplay(context.state.mode)
+      let name = context.attributes.metadata?.name ?? "Rest"
+      return DynamicIsland {
         DynamicIslandExpandedRegion(.leading) {
-          Text(context.attributes.metadata?.name ?? "Rest").font(.headline).lineLimit(1)
-            .padding(.leading, 8)
+          HStack(spacing: 6) {
+            Image(systemName: display.iconName)
+              .font(.caption.weight(.bold))
+              .foregroundStyle(display.accentColor)
+              .accessibilityHidden(true)
+            Text(name)
+              .font(.headline)
+              .foregroundStyle(.white)
+              .lineLimit(1)
+          }
+          .padding(.leading, 8)
+          .environment(\.colorScheme, .dark)
         }
         DynamicIslandExpandedRegion(.trailing) {
-          RestTime(phase: context.state.phase).font(.title).foregroundStyle(.orange).fixedSize()
+          RestDisplayTime(display: display)
+            .font(.system(.title, design: .rounded, weight: .semibold))
+            .foregroundStyle(display.timerColor)
+            .padding(.trailing, 8)
+            .environment(\.colorScheme, .dark)
         }
         DynamicIslandExpandedRegion(.bottom) {
-          Controls(state: context.state)
+          VStack(spacing: 10) {
+            RestControls(alarmID: context.state.alarmID, display: display)
+            RestProgressBar(display: display)
+          }
+          .padding(.horizontal, 8)
+          .padding(.top, 4)
+          .padding(.bottom, 6)
+          .environment(\.colorScheme, .dark)
         }
       } compactLeading: {
-        Image(systemName: context.state.paused ? "pause.fill" : "timer").foregroundStyle(.orange)
+        Image(systemName: display.iconName)
+          .foregroundStyle(display.accentColor)
+          .accessibilityLabel(display.accessibilityStatus)
       } compactTrailing: {
-        RestTime(phase: context.state.phase).font(.subheadline.weight(.semibold))
-          .foregroundStyle(.orange).frame(width: 46)
+        if display.isRinging {
+          Text("Done")
+            .font(.caption.weight(.bold))
+            .foregroundStyle(Color.restEmber)
+        } else {
+          RestDisplayTime(display: display)
+            .font(.system(.subheadline, design: .rounded, weight: .semibold))
+            .foregroundStyle(display.timerColor)
+            .frame(minWidth: 38, maxWidth: 56, alignment: .trailing)
+        }
       } minimal: {
-        Image(systemName: context.state.paused ? "pause.fill" : "timer").foregroundStyle(.orange)
+        Image(systemName: display.iconName)
+          .foregroundStyle(display.accentColor)
+          .accessibilityLabel(display.accessibilityStatus)
       }
+      .keylineTint(.restEmber)
     }
   }
 }

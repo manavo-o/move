@@ -36,7 +36,7 @@ struct History: View {
                 Text(typeSize >= .xxLarge || !Calendar.current.isDate(row.end, equalTo: .now, toGranularity: .year)
                   ? date : row.end.formatted(.dateTime.weekday(.wide).hour().minute()))
                   .font(.caption).foregroundStyle(.secondary).accessibilityLabel(date)
-              }.offset(x: revealedSession == row.id ? (typeSize >= .xxLarge ? 82 : 18) : 0)
+              }.padding(.leading, revealedSession == row.id && typeSize < .xxLarge ? 18 : 0)
             }.padding(.vertical, 4)
           }
           .swipeActions(allowsFullSwipe: false) {
@@ -49,7 +49,9 @@ struct History: View {
         if more {
           ProgressView().id(rows.last?.id).task { await load(after: rows.last) }
         }
-      }.scrollEdgeEffectStyle(.hard, for: .bottom).navigationTitle("History")
+      }.scrollEdgeEffectHidden(true, for: .bottom)
+        .contentMargins(.bottom, 24, for: .scrollContent)
+        .navigationTitle("History")
         .toolbarTitleDisplayMode(.inlineLarge)
         .searchable(text: $search, prompt: "Workout or exercise")
         .toolbar {
@@ -281,7 +283,9 @@ struct Progress: View {
             withAnimation(reduceMotion ? nil : .snappy) { proxy.scrollTo("groupResults", anchor: .center) }
           }
         }
-      }.scrollEdgeEffectStyle(.hard, for: .bottom).navigationTitle("Progress").toolbarTitleDisplayMode(.inlineLarge)
+      }.scrollEdgeEffectHidden(true, for: .bottom)
+        .contentMargins(.bottom, 24, for: .scrollContent)
+        .navigationTitle("Progress").toolbarTitleDisplayMode(.inlineLarge)
     }
   }
 }

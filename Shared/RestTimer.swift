@@ -3,6 +3,15 @@ import AlarmKit
 import AppIntents
 import SwiftUI
 
+extension Color {
+  static let ember = Color(
+    uiColor: UIColor { traits in
+      traits.userInterfaceStyle == .dark
+        ? UIColor(red: 1, green: 0.47, blue: 0.23, alpha: 1)
+        : UIColor(red: 0.76, green: 0.24, blue: 0.04, alpha: 1)
+    })
+}
+
 struct RestMetadata: AlarmMetadata {
   let name: String
 }
@@ -218,7 +227,12 @@ struct ControlRest: LiveActivityIntent {
 
   @MainActor func perform() async throws -> some IntentResult {
     let control = TimerControl.shared
-    guard control.timer?.id.uuidString == timerID else { return .result() }
+    guard control.timer?.id.uuidString == timerID else {
+      if action == .skip, let id = UUID(uuidString: timerID) {
+        do { try AlarmManager.shared.cancel(id: id) } catch { try? AlarmManager.shared.stop(id: id) }
+      }
+      return .result()
+    }
     switch action {
     case .toggle: control.togglePause()
     case .extend: await control.extend()
