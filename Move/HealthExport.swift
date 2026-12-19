@@ -14,7 +14,7 @@ import SwiftUI
     do {
       try await health.requestAuthorization(toShare: [type], read: [])
       try checkPermission()
-      store.journal.healthQueue = []
+      store.healthQueue = []
       issue = nil
     } catch { issue = error.localizedDescription }
   }
@@ -26,12 +26,12 @@ import SwiftUI
   }
 
   func disable(_ store: Store) {
-    store.journal.healthQueue = nil
+    store.healthQueue = nil
     issue = nil
   }
 
   func flush(_ store: Store) {
-    guard !busy, store.journal.healthQueue?.first != nil else { return }
+    guard !busy, store.healthQueue?.first != nil else { return }
     busy = true
     Task {
       defer { busy = false }
@@ -41,12 +41,26 @@ import SwiftUI
   }
 
   static func drain(_ store: Store, write: (UUID, Date, Date) async throws -> Void) async throws {
-    while let id = store.journal.healthQueue?.first {
-      if let workout = try await store.perform({ try $0.workout(id: id.uuidString) }), let end = workout.ended {
-        try await write(id, workout.started, end)
+    guard let pending = store.healthQueue, !pending.isEmpty else { return }
+    let bounds = try await store.read { try $0.sessionBounds(ids: pending) }
+    var processed = Set<UUID>()
+    var failure: Error?
+    for id in pending {
+      if processed.contains(id) { continue }
+      if let interval = bounds[id] {
+        do {
+          try await write(id, interval.started, interval.ended)
+        } catch {
+          failure = error
+          break
+        }
       }
-      store.journal.healthQueue?.removeAll { $0 == id }
+      processed.insert(id)
     }
+    if !processed.isEmpty {
+      store.healthQueue?.removeAll { processed.contains($0) }
+    }
+    if let failure { throw failure }
   }
 
   private func write(_ id: UUID, start: Date, end: Date) async throws {
@@ -78,7 +92,7 @@ struct HealthSettings: View {
       Section {
         Toggle(
           isOn: Binding(
-            get: { store.journal.healthQueue != nil },
+            get: { store.healthQueue != nil },
             set: { enabled in
               if enabled { Task { await health.enable(store) } } else { health.disable(store) }
             }
@@ -89,7 +103,7 @@ struct HealthSettings: View {
         if let issue = health.issue {
           Text(issue).font(.footnote).foregroundStyle(.secondary)
         }
-        if let queue = store.journal.healthQueue, !queue.isEmpty {
+        if let queue = store.healthQueue, !queue.isEmpty {
           Button("Retry Pending Workouts (\(queue.count))") { health.flush(store) }
             .disabled(health.busy)
         }

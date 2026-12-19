@@ -1,5 +1,6 @@
 import AlarmKit
 import Observation
+import SQLite3
 import FoundationModels
 import XCTest
 
@@ -914,5 +915,266 @@ extension JournalTests {
     XCTAssertEqual(previous[key]?.sets, [latest])
     XCTAssertEqual(session.exercises[0].sets.first?.weight, 0)
     XCTAssertEqual(session.completedCount, 0)
+  }
+}
+
+extension JournalTests {
+  @MainActor func testActiveSplitMigrationAndOverride() async throws {
+    let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let url = folder.appending(path: "journal")
+    let sqliteURL = url.appendingPathExtension("sqlite")
+    var initial = Journal()
+    var active = Workout.routine("Push", ["Bench Press"]).fresh()
+    active.exercises[0].sets[0] = Entry(weight: 60, reps: 8, done: true)
+    initial.active = active
+    let db = try Database(sqliteURL)
+    let raw = String(decoding: try JSONEncoder().encode(initial), as: UTF8.self)
+    var conn: OpaquePointer?
+    XCTAssertEqual(sqlite3_open_v2(sqliteURL.path, &conn, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+    let sql = "INSERT OR REPLACE INTO state VALUES(1, '\(raw.replacingOccurrences(of: "'", with: "''"))'); DELETE FROM state WHERE id=2;"
+    XCTAssertEqual(sqlite3_exec(conn, sql, nil, nil, nil), SQLITE_OK)
+    sqlite3_close(conn)
+    XCTAssertTrue(try db.needsActiveSplitMigration())
+    XCTAssertEqual(try db.load()?.active?.id, active.id)
+    try db.saveActive(nil)
+    XCTAssertNil(try db.load()?.active)
+
+    XCTAssertEqual(sqlite3_open_v2(sqliteURL.path, &conn, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+    XCTAssertEqual(sqlite3_exec(conn, sql, nil, nil, nil), SQLITE_OK)
+    sqlite3_close(conn)
+    let migrated = Store(url: url)
+    XCTAssertEqual(migrated.active?.id, active.id)
+    XCTAssertFalse(try XCTUnwrap(migrated.database).needsActiveSplitMigration())
+    migrated.goal = 5
+    await migrated.flushActive()
+    XCTAssertEqual(Store(url: url).active?.id, active.id)
+    XCTAssertEqual(Store(url: url).goal, 5)
+  }
+
+  func testSummaryAndSearchMigrationFromVersion1() throws {
+    let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let sqliteURL = folder.appending(path: "journal.sqlite")
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    do {
+      let db = try Database(sqliteURL)
+      var lift = Exercise(name: "Bench Press", sets: [Entry(weight: 100, reps: 5, done: true)])
+      lift.editName("Flat Bench", keepingHistory: true)
+      try db.insert(Workout(name: "Upper", exercises: [lift], started: date, ended: date))
+      try db.insert(
+        Workout(
+          name: "Upper",
+          exercises: [Exercise(name: "Bench Press", sets: [Entry(weight: 80, reps: 10, done: true)])],
+          started: date.addingTimeInterval(60), ended: date.addingTimeInterval(60)))
+    }
+    var conn: OpaquePointer?
+    XCTAssertEqual(sqlite3_open_v2(sqliteURL.path, &conn, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+    let reset = "DELETE FROM liftSummary; DELETE FROM routineSummary; DELETE FROM aliasSummary; PRAGMA user_version = 1;"
+    XCTAssertEqual(sqlite3_exec(conn, reset, nil, nil, nil), SQLITE_OK)
+    sqlite3_close(conn)
+
+    let reopened = try Database(sqliteURL)
+    let summary = try XCTUnwrap(reopened.summary().first)
+    XCTAssertEqual(summary.exercise, "Bench Press")
+    XCTAssertEqual(summary.sessions, 2)
+    XCTAssertEqual(summary.sets, 2)
+    XCTAssertEqual(summary.bestKg, 100)
+    XCTAssertEqual(summary.bestReps, 10)
+    XCTAssertEqual(try reopened.page(matching: "Flat Bench").count, 1)
+    XCTAssertEqual(try reopened.page(matching: "Upper").count, 2)
+    XCTAssertTrue(try reopened.page(matching: "Missing").isEmpty)
+
+    let firstID = try XCTUnwrap(reopened.page(matching: "Flat Bench").first?.id)
+    try reopened.delete(firstID)
+    let afterDelete = try XCTUnwrap(reopened.summary().first)
+    XCTAssertEqual(afterDelete.sessions, 1)
+    XCTAssertEqual(afterDelete.bestKg, 80)
+    XCTAssertEqual(afterDelete.bestReps, 10)
+    XCTAssertTrue(try reopened.page(matching: "Flat Bench").isEmpty)
+
+    let lastID = try XCTUnwrap(reopened.page().first?.id)
+    try reopened.delete(lastID)
+    XCTAssertTrue(try reopened.summary().isEmpty)
+    XCTAssertTrue(try reopened.page(matching: "Upper").isEmpty)
+  }
+
+  @MainActor func testDebouncedActiveCannotOverwriteCommit() async throws {
+    let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appending(path: "journal")
+    let store = Store(url: url)
+    store.start(.routine("Strength", ["Squat"]))
+    var workout = try XCTUnwrap(store.active)
+    workout.exercises[0].sets[0] = Entry(weight: 95, reps: 5, done: true)
+    store.updateActive(workout)
+    var conn: OpaquePointer?
+    XCTAssertEqual(sqlite3_open_v2(url.appendingPathExtension("sqlite").path, &conn, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+    sqlite3_close(conn)
+    await store.finish()
+    try await Task.sleep(for: .milliseconds(450))
+    XCTAssertNil(store.active)
+    XCTAssertNil(Store(url: url).active)
+    XCTAssertEqual(try store.database?.workout(lift: "Squat")?.volume, 475)
+
+    store.start(.routine("Pull", ["Barbell Row"]))
+    var pull = try XCTUnwrap(store.active)
+    pull.exercises[0].sets[0] = Entry(weight: 70, reps: 6, done: true)
+    store.updateActive(pull)
+    await store.flushActive()
+    XCTAssertEqual(Store(url: url).active?.volume, 420)
+  }
+
+  @MainActor func testReaderPropagatesCancellation() async throws {
+    let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let store = Store(url: folder.appending(path: "journal"))
+    let task = Task {
+      try await store.read { database in
+        withUnsafeCurrentTask { _ in }
+        for _ in 0..<20 {
+          try database.checkCancellation()
+          Thread.sleep(forTimeInterval: 0.01)
+        }
+        return 1
+      }
+    }
+    try await Task.sleep(for: .milliseconds(20))
+    task.cancel()
+    do {
+      _ = try await task.value
+      XCTFail("Expected CancellationError")
+    } catch is CancellationError {}
+  }
+
+  func testMergePreviewByteEqualFastPathAndConflict() throws {
+    let main = try temporaryDatabase()
+    let incoming = try temporaryDatabase()
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    let workout = Workout(
+      name: "Push", exercises: [Exercise(name: "Bench Press", sets: [Entry(weight: 60, reps: 8, done: true)])],
+      started: date, ended: date.addingTimeInterval(1800))
+    try main.insert(workout)
+    try incoming.insert(workout)
+    var calls = 0
+    let skipped = try main.mergePreview(incoming.url) { _, _ in
+      calls += 1
+      return false
+    }
+    XCTAssertEqual(skipped, 1)
+    XCTAssertEqual(calls, 0)
+
+    let conflict = try temporaryDatabase()
+    var altered = workout
+    altered.name = "Different"
+    try conflict.insert(altered)
+    XCTAssertThrowsError(
+      try main.mergePreview(conflict.url) { a, b in
+        calls += 1
+        return a.name == b.name
+      })
+    XCTAssertEqual(calls, 1)
+  }
+
+  func testSummaryKeysetPageAfterIDAndSeriesFallback() throws {
+    let db = try temporaryDatabase()
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    var ids = [String]()
+    try db.transaction {
+      for i in 0..<5 {
+        let liftName = String(format: "Lift %02d", i)
+        let workout = Workout(
+          name: "S\(i)",
+          exercises: [Exercise(name: liftName, sets: [Entry(weight: Double(10 + i), reps: 8, done: true)])],
+          started: date.addingTimeInterval(Double(i) * 60),
+          ended: date.addingTimeInterval(Double(i) * 60 + 30))
+        ids.append(workout.id.uuidString)
+        try db.insert(workout)
+      }
+      for i in 0..<3 {
+        let t = date.addingTimeInterval(Double(i) * 86400)
+        try db.insert(
+          Workout(
+            name: "BW",
+            exercises: [Exercise(name: "Pull-Up", sets: [Entry(weight: 0, reps: 5 + i, done: true)])],
+            started: t, ended: t.addingTimeInterval(600)))
+      }
+    }
+    let page1 = try db.summary(matching: "Lift", after: nil, limit: 2)
+    XCTAssertEqual(page1.map(\.exercise), ["Lift 00", "Lift 01"])
+    let page2 = try db.summary(matching: "Lift", after: page1.last?.exercise, limit: 2)
+    XCTAssertEqual(page2.map(\.exercise), ["Lift 02", "Lift 03"])
+    XCTAssertEqual(try db.ended(of: ids[4]), date.addingTimeInterval(270))
+    let afterPage = try XCTUnwrap(try db.page(afterID: ids[4]))
+    XCTAssertEqual(afterPage.first?.id, ids[3])
+    XCTAssertNil(try db.page(afterID: UUID().uuidString))
+
+    let bodyweight = try db.seriesWithFallback(name: "Pull-Up", since: .distantPast, preferReps: nil)
+    XCTAssertTrue(bodyweight.isReps)
+    XCTAssertEqual(bodyweight.points.map(\.value), [5, 6, 7])
+    let forcedWeight = try db.seriesWithFallback(name: "Pull-Up", since: .distantPast, preferReps: false)
+    XCTAssertFalse(forcedWeight.isReps)
+    XCTAssertTrue(forcedWeight.points.allSatisfy { $0.value == 0 })
+    let weighted = try db.seriesWithFallback(name: "Lift 04", since: .distantPast, preferReps: nil)
+    XCTAssertFalse(weighted.isReps)
+    XCTAssertEqual(weighted.points.first?.value, 14)
+  }
+
+  @MainActor func testFineGrainedObservationAndMatchingHistoryCacheRefresh() async throws {
+    let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let store = Store(url: folder.appending(path: "journal"))
+    store.start(.routine("Strength", ["Squat"]))
+    var activeChanges = 0
+    withObservationTracking {
+      _ = store.active
+    } onChange: {
+      MainActor.assumeIsolated { activeChanges += 1 }
+    }
+    store.goal = 5
+    store.presenting = false
+    XCTAssertEqual(activeChanges, 0)
+    store.presenting = true
+    var active = try XCTUnwrap(store.active)
+    active.exercises[0].sets[0].weight = 42
+    store.updateActive(active)
+    store.presenting = false
+    XCTAssertEqual(activeChanges, 1)
+
+    XCTAssertNil(store.matchingHistory(for: "ohp"))
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    try await store.perform { database in
+      try database.insert(
+        Workout(
+          name: "Shoulders",
+          exercises: [Exercise(name: "Overhead Press", sets: [Entry(weight: 40, reps: 5, done: true)])],
+          started: date, ended: date.addingTimeInterval(600)))
+    }
+    await store.refresh()
+    XCTAssertEqual(store.matchingHistory(for: "ohp"), "Overhead Press")
+    XCTAssertEqual(store.matchingHistory(for: "overhead press"), "Overhead Press")
+  }
+
+  @MainActor func testHealthDrainPreservesConcurrentAdditionsAndDeduplicates() async throws {
+    let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appending(path: "journal")
+    let store = Store(url: url)
+    store.healthQueue = []
+    store.start(.routine("Strength", ["Squat"]))
+    let first = try XCTUnwrap(store.active)
+    store.active?.exercises[0].sets[0] = Entry(weight: 50, reps: 5, done: true)
+    await store.finish(at: first.started.addingTimeInterval(300))
+    store.healthQueue?.append(first.id)
+    let concurrent = UUID()
+    var sent = [UUID]()
+    try await HealthExport.drain(store) { id, _, _ in
+      sent.append(id)
+      store.healthQueue?.append(concurrent)
+    }
+    XCTAssertEqual(sent, [first.id])
+    XCTAssertEqual(store.healthQueue, [concurrent])
   }
 }
