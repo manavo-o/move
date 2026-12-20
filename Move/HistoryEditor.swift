@@ -35,23 +35,34 @@ struct HistoryEditor: View {
 
   var body: some View {
     let stacked = typeSize >= .xxLarge
+    let scale = store.scale
+    let unit = store.unit
     NavigationStack {
       Form {
         TextField("Workout name", text: $draft.name)
-        ForEach($draft.exercises) { $lift in
+        ForEach(draft.exercises.enumerated(), id: \.element.id) { exerciseIndex, lift in
           let timed = lift.timed
           Section {
-            ForEach($lift.sets) { $entry in
-              if stacked {
-                VStack { fields($entry, timed: timed) }
-              } else {
-                HStack(spacing: 16) { fields($entry, timed: timed) }
-              }
-            }.onDelete { lift.sets.remove(atOffsets: $0) }
+            ForEach(lift.sets.enumerated(), id: \.element.id) { setIndex, item in
+              HistorySetRow(
+                snapshot: item,
+                exerciseIndex: exerciseIndex,
+                setIndex: setIndex,
+                entry: $draft.exercises[exerciseIndex].sets[setIndex],
+                timed: timed,
+                stacked: stacked,
+                scale: scale,
+                unit: unit
+              ).equatable()
+            }.onDelete { indices in
+              guard let i = draft.exercises.firstIndex(where: { $0.id == lift.id }) else { return }
+              draft.exercises[i].sets.remove(atOffsets: indices)
+            }
             Button("Add Set", systemImage: "plus") {
-              var next = lift.sets.last ?? Entry(done: true)
+              guard let i = draft.exercises.firstIndex(where: { $0.id == lift.id }) else { return }
+              var next = draft.exercises[i].sets.last ?? Entry(done: true)
               next.id = UUID()
-              lift.sets.append(next)
+              draft.exercises[i].sets.append(next)
             }.disabled(lift.sets.count >= 50)
               .listRowSeparator(.hidden, edges: .bottom)
           } header: {
@@ -100,15 +111,39 @@ struct HistoryEditor: View {
       }
     }
   }
+}
 
-  @ViewBuilder private func fields(_ entry: Binding<Entry>, timed: Bool) -> some View {
-    let scale = store.scale
-    LabeledContent(store.unit) {
+private struct HistorySetRow: View, Equatable {
+  let snapshot: Entry
+  let exerciseIndex: Int
+  let setIndex: Int
+  @Binding var entry: Entry
+  let timed: Bool
+  let stacked: Bool
+  let scale: Double
+  let unit: String
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.snapshot == rhs.snapshot && lhs.exerciseIndex == rhs.exerciseIndex
+      && lhs.setIndex == rhs.setIndex && lhs.timed == rhs.timed
+      && lhs.stacked == rhs.stacked && lhs.scale == rhs.scale && lhs.unit == rhs.unit
+  }
+
+  var body: some View {
+    if stacked {
+      VStack { fields }
+    } else {
+      HStack(spacing: 16) { fields }
+    }
+  }
+
+  @ViewBuilder private var fields: some View {
+    LabeledContent(unit) {
       TextField(
         "0",
         value: Binding<Double?>(
-          get: { entry.wrappedValue.weight * scale },
-          set: { entry.wrappedValue.weight = ($0 ?? 0) / scale }
+          get: { snapshot.weight * scale },
+          set: { entry.weight = ($0 ?? 0) / scale }
         ), format: .number.precision(.fractionLength(0...2))
       ).keyboardType(.decimalPad)
         .multilineTextAlignment(.trailing).monospacedDigit()
@@ -119,8 +154,8 @@ struct HistoryEditor: View {
       TextField(
         "0",
         value: Binding<Int?>(
-          get: { entry.wrappedValue.reps },
-          set: { entry.wrappedValue.reps = $0 ?? 0 }
+          get: { snapshot.reps },
+          set: { entry.reps = $0 ?? 0 }
         ), format: .number.grouping(.never)
       ).keyboardType(.numberPad)
         .multilineTextAlignment(.trailing).monospacedDigit()
