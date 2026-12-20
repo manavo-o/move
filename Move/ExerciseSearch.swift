@@ -11,14 +11,34 @@ struct ExercisePicker: View {
     let query: String
   }
 
+  private struct VersionedPrepared {
+    let key: SourceKey
+    let prepared: ExerciseSearch.Prepared
+  }
+
   @Environment(\.dismiss) var dismiss
   @Environment(Store.self) var store
   @State private var query = ""
-  @State private var prepared: ExerciseSearch.Prepared?
+  @State private var preparedState: VersionedPrepared?
+  @State private var displayedSource: SourceKey?
   @State private var displayedText = ""
   @State private var suggestions = [String]()
   @State private var showCreate = false
+  @State private var submitTask: Task<Void, Never>?
+  @State private var didSelect = false
   let select: (String) -> Void
+
+  private static func runDetached<T>(
+    priority: TaskPriority = .userInitiated,
+    _ operation: @escaping @Sendable () -> T
+  ) async -> T {
+    let work = Task.detached(priority: priority, operation: operation)
+    return await withTaskCancellationHandler {
+      await work.value
+    } onCancel: {
+      work.cancel()
+    }
+  }
 
   private static func routineFingerprint(_ routines: [Workout]) -> Int {
     var hasher = Hasher()
@@ -54,19 +74,33 @@ struct ExercisePicker: View {
   }
 
   func choose(_ name: String) {
+    guard !didSelect else { return }
+    didSelect = true
+    submitTask?.cancel()
+    submitTask = nil
     select(name)
     dismiss()
   }
 
-  private func refreshSearch(text: String, using index: ExerciseSearch.Prepared) async {
+  private func cancelAndDismiss() {
+    didSelect = true
+    submitTask?.cancel()
+    submitTask = nil
+    dismiss()
+  }
+
+  private func refreshSearch(
+    text: String, source: SourceKey, using index: ExerciseSearch.Prepared
+  ) async {
     if text.isEmpty {
+      guard preparedState?.key == source else { return }
       displayedText = ""
+      displayedSource = source
       suggestions = []
       showCreate = false
       return
     }
-    let result = await Task.detached(priority: .userInitiated) {
-      () -> ([String], Bool)? in
+    let result = await Self.runDetached { () -> ([String], Bool)? in
       guard !Task.isCancelled else { return nil }
       let key = ExerciseSearch.normalize(text)
       let items = index.suggestions(normalizedKey: key)
@@ -75,9 +109,12 @@ struct ExercisePicker: View {
         ExerciseSearch.canonical(normalizedKey: key) == nil
         && !index.hasCustom(normalizedKey: key)
       return (items, canCreate)
-    }.value
-    guard !Task.isCancelled, let (items, canCreate) = result else { return }
+    }
+    guard !Task.isCancelled, preparedState?.key == source, let (items, canCreate) = result else {
+      return
+    }
     displayedText = text
+    displayedSource = source
     suggestions = items
     showCreate = canCreate
   }
@@ -88,8 +125,8 @@ struct ExercisePicker: View {
       revision: store.revision,
       routineFingerprint: Self.routineFingerprint(store.routines)
     )
-    let sections = prepared?.emptySections ?? ExerciseSearch.catalogEmptySections
-    let frequent = prepared?.frequent ?? []
+    let sections = preparedState?.prepared.emptySections ?? ExerciseSearch.catalogEmptySections
+    let frequent = preparedState?.prepared.frequent ?? []
     NavigationStack {
       List {
         if displayedText.isEmpty {
@@ -120,53 +157,71 @@ struct ExercisePicker: View {
       }
       .searchable(text: $query, prompt: "Exercise, abbreviation or custom name")
       .onSubmit(of: .search) {
-        guard !text.isEmpty else { return }
-        if displayedText == text {
+        guard !text.isEmpty, !didSelect else { return }
+        submitTask?.cancel()
+        submitTask = nil
+        if displayedText == text, displayedSource == sourceKey, preparedState?.key == sourceKey {
           choose(suggestions.first ?? text)
           return
         }
-        let existing = prepared
+        let matchingPrepared = preparedState?.key == sourceKey ? preparedState?.prepared : nil
         let snapshot: (totals: [String: Int], routineNames: [String]) =
-          existing == nil ? snapshotKnownSource() : (totals: [:], routineNames: [])
-        Task {
-          let match = await Task.detached(priority: .userInitiated) { () -> String? in
-            if let existing {
-              return existing.suggestions(normalizedKey: ExerciseSearch.normalize(text)).first
+          matchingPrepared == nil ? snapshotKnownSource() : (totals: [:], routineNames: [])
+        let submittedText = text
+        submitTask = Task {
+          let match = await Self.runDetached { () -> String? in
+            guard !Task.isCancelled else { return nil }
+            if let matchingPrepared {
+              return matchingPrepared.suggestions(
+                normalizedKey: ExerciseSearch.normalize(submittedText)
+              ).first
             }
             let known = Self.buildKnown(totals: snapshot.totals, routineNames: snapshot.routineNames)
-            return ExerciseSearch.suggestions(text, known: known).first
-          }.value
-          choose(match ?? text)
+            guard !Task.isCancelled else { return nil }
+            return ExerciseSearch.suggestions(submittedText, known: known).first
+          }
+          guard !Task.isCancelled else { return }
+          submitTask = nil
+          choose(match ?? submittedText)
         }
+      }
+      .onDisappear {
+        submitTask?.cancel()
+        submitTask = nil
       }
       .task(id: sourceKey) {
         let snapshot = snapshotKnownSource()
-        let next = await Task.detached(priority: .userInitiated) {
-          () -> ExerciseSearch.Prepared? in
+        let currentSource = sourceKey
+        let next = await Self.runDetached { () -> ExerciseSearch.Prepared? in
           guard !Task.isCancelled else { return nil }
           let known = Self.buildKnown(totals: snapshot.totals, routineNames: snapshot.routineNames)
           guard !Task.isCancelled else { return nil }
           let built = ExerciseSearch.Prepared(known: known)
           return Task.isCancelled ? nil : built
-        }.value
+        }
         guard !Task.isCancelled, let next else { return }
-        prepared = next
-        if text.isEmpty || displayedText == text {
-          await refreshSearch(text: text, using: next)
+        preparedState = VersionedPrepared(key: currentSource, prepared: next)
+        let latestText = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if latestText.isEmpty || displayedText == latestText || displayedSource != currentSource {
+          await refreshSearch(text: latestText, source: currentSource, using: next)
         }
       }
       .task(id: SearchKey(source: sourceKey, query: text)) {
-        guard let index = prepared else { return }
-        if text.isEmpty {
-          await refreshSearch(text: "", using: index)
+        let searchSource = sourceKey
+        let searchText = text
+        guard let versioned = preparedState, versioned.key == searchSource else { return }
+        if searchText.isEmpty {
+          await refreshSearch(text: "", source: searchSource, using: versioned.prepared)
           return
         }
         try? await Task.sleep(for: .milliseconds(120))
-        guard !Task.isCancelled else { return }
-        await refreshSearch(text: text, using: index)
+        guard !Task.isCancelled, let current = preparedState, current.key == searchSource else {
+          return
+        }
+        await refreshSearch(text: searchText, source: searchSource, using: current.prepared)
       }
       .navigationTitle("Exercises")
-      .toolbar { Button("Cancel") { dismiss() } }
+      .toolbar { Button("Cancel") { cancelAndDismiss() } }
     }
   }
 }
