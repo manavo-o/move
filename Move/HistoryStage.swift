@@ -105,12 +105,13 @@ final class HistoryStage: @unchecked Sendable {
       let ignored =
         notes ? try await HistoryNotes.convert(original, to: input, progress: progress) : 0
       progress("Checking workouts…")
-      let db = try Database(folder.appending(path: "preview.sqlite"))
+      let db = try Database(folder.appending(path: "preview.sqlite"), staging: true)
       let result = try HistoryImport.run(
         file: input, database: db, defaultPounds: pounds, mapping: mapping, freshDatabase: true
       ) {
         progress("Checked \($0) workouts…")
       }
+      try db.finishStaging()
       return HistoryStage(folder: folder, original: original, result: result, ignored: ignored)
     } catch {
       try? manager.removeItem(at: folder)
@@ -126,7 +127,7 @@ final class HistoryStage: @unchecked Sendable {
     try Task.checkCancellation()
     let target = try Database(url)
     let skipped = try target.mergePreview(databaseURL) {
-      try HistoryRecord.from($0) == HistoryRecord.from($1)
+      try HistoryRecord.workoutsMatch($0, $1)
     }
     if keepOriginal && FileManager.default.fileExists(atPath: original.path) {
       let manager = FileManager.default
