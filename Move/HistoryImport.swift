@@ -133,20 +133,27 @@ struct HistoryRecord: Codable, Equatable {
     return withUnsafeBytes(of: &source) { raw -> UUID in
       let lo = raw.loadUnaligned(fromByteOffset: 0, as: UInt64.self)
       let hi = raw.loadUnaligned(fromByteOffset: 8, as: UInt64.self)
-      let a = mix64(lo ^ tag).bigEndian
+      let a = mix64(lo ^ tag)
       let p = permute56(hi ^ tag)
-      let b = ((mix64(hi ^ (tag &* 0x9e37_79b9_7f4a_7c15) ^ a) & 0xff00_0000_0000_0000) | p)
-        .bigEndian
-      var out = (
-        UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
-        UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0)
+      let b = (mix64(hi ^ (tag &* 0x9e37_79b9_7f4a_7c15) ^ a) & 0xff00_0000_0000_0000) | p
+      let out: uuid_t = (
+        UInt8(truncatingIfNeeded: a >> 56),
+        UInt8(truncatingIfNeeded: a >> 48),
+        UInt8(truncatingIfNeeded: a >> 40),
+        UInt8(truncatingIfNeeded: a >> 32),
+        UInt8(truncatingIfNeeded: a >> 24),
+        UInt8(truncatingIfNeeded: a >> 16),
+        (UInt8(truncatingIfNeeded: a >> 8) & 0x0f) | 0x80,
+        UInt8(truncatingIfNeeded: a),
+        (UInt8(truncatingIfNeeded: b >> 56) & 0x3f) | 0x80,
+        UInt8(truncatingIfNeeded: b >> 48),
+        UInt8(truncatingIfNeeded: b >> 40),
+        UInt8(truncatingIfNeeded: b >> 32),
+        UInt8(truncatingIfNeeded: b >> 24),
+        UInt8(truncatingIfNeeded: b >> 16),
+        UInt8(truncatingIfNeeded: b >> 8),
+        UInt8(truncatingIfNeeded: b)
       )
-      withUnsafeMutableBytes(of: &out) { dst in
-        dst.storeBytes(of: a, toByteOffset: 0, as: UInt64.self)
-        dst.storeBytes(of: b, toByteOffset: 8, as: UInt64.self)
-        dst[6] = (dst[6] & 0x0f) | 0x80
-        dst[8] = (dst[8] & 0x3f) | 0x80
-      }
       return UUID(uuid: out)
     }
   }

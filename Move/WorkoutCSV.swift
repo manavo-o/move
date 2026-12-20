@@ -854,22 +854,49 @@ final class WorkoutCSV {
       }
 
       let d = sliceFor(dateIndex)
-      let sameDate = !lifts.isEmpty && Self.bytesEqual(d.slice, lastDateBytes)
+      let rawDateMatch = !lastDate.isEmpty && Self.bytesEqual(d.slice, lastDateBytes)
+      let decodedDate: String?
+      let dateMatchesCache: Bool
+      if rawDateMatch {
+        decodedDate = lastDate
+        dateMatchesCache = true
+      } else if d.needsUnicodeTrim {
+        let trimmed = try Self.decodeTrimmed(d.slice, needsUnicodeTrim: true)
+        decodedDate = trimmed
+        dateMatchesCache = !lastDate.isEmpty && trimmed == lastDate
+      } else {
+        decodedDate = nil
+        dateMatchesCache = false
+      }
+      let sameDate = !lifts.isEmpty && dateMatchesCache
+
       let wField = workoutIndex.map { sliceFor($0) }
-      let sameWorkout: Bool
-      if !lifts.isEmpty {
-        if let wField {
-          if wField.slice.count == 0 {
-            sameWorkout = lastWorkoutBytes == Self.defaultWorkoutBytes
-          } else {
-            sameWorkout = Self.bytesEqual(wField.slice, lastWorkoutBytes)
-          }
+      let decodedWorkout: String?
+      let workoutMatchesCache: Bool
+      if let wField {
+        if wField.slice.count == 0 {
+          decodedWorkout = "Workout"
+          workoutMatchesCache = lastWorkoutBytes == Self.defaultWorkoutBytes
+        } else if !lastWorkout.isEmpty && Self.bytesEqual(wField.slice, lastWorkoutBytes) {
+          decodedWorkout = lastWorkout
+          workoutMatchesCache = true
+        } else if wField.needsUnicodeTrim {
+          let raw = try Self.decodeTrimmed(wField.slice, needsUnicodeTrim: true)
+          let resolved = raw.isEmpty ? "Workout" : raw
+          decodedWorkout = resolved
+          workoutMatchesCache =
+            raw.isEmpty
+            ? lastWorkoutBytes == Self.defaultWorkoutBytes
+            : (!lastWorkout.isEmpty && resolved == lastWorkout)
         } else {
-          sameWorkout = lastWorkoutBytes == Self.defaultWorkoutBytes
+          decodedWorkout = nil
+          workoutMatchesCache = false
         }
       } else {
-        sameWorkout = false
+        decodedWorkout = "Workout"
+        workoutMatchesCache = lastWorkoutBytes == Self.defaultWorkoutBytes
       }
+      let sameWorkout = !lifts.isEmpty && workoutMatchesCache
       let sameSession = sameDate && sameWorkout && !lifts.isEmpty
 
       let boundaryColumn = endTimeIndex ?? durationIndex
@@ -894,28 +921,19 @@ final class WorkoutCSV {
       var finished: HistoryRecord?
       if !sameSession {
         let dateString: String
-        let dateMatchesCache = Self.bytesEqual(d.slice, lastDateBytes)
-        if dateMatchesCache && !lastDate.isEmpty {
-          dateString = lastDate
+        if let decodedDate {
+          dateString = decodedDate
         } else {
           dateString = try Self.decodeTrimmed(d.slice, needsUnicodeTrim: d.needsUnicodeTrim)
         }
         let workoutString: String
-        let workoutMatchesCache: Bool
-        if let wField {
-          if wField.slice.count == 0 {
-            workoutMatchesCache = lastWorkoutBytes == Self.defaultWorkoutBytes
-            workoutString = "Workout"
-          } else if Self.bytesEqual(wField.slice, lastWorkoutBytes) && !lastWorkout.isEmpty {
-            workoutMatchesCache = true
-            workoutString = lastWorkout
-          } else {
-            workoutMatchesCache = false
-            let decoded = try Self.decodeTrimmed(wField.slice, needsUnicodeTrim: wField.needsUnicodeTrim)
-            workoutString = decoded.isEmpty ? "Workout" : decoded
-          }
+        if let decodedWorkout {
+          workoutString = decodedWorkout
+        } else if let wField {
+          let decoded = try Self.decodeTrimmed(
+            wField.slice, needsUnicodeTrim: wField.needsUnicodeTrim)
+          workoutString = decoded.isEmpty ? "Workout" : decoded
         } else {
-          workoutMatchesCache = lastWorkoutBytes == Self.defaultWorkoutBytes
           workoutString = "Workout"
         }
         let boundaryString: String
@@ -1171,7 +1189,7 @@ final class WorkoutCSV {
       return Double(hours * 3600 + minutes * 60 + secs)
     }
     pos = 0
-    guard let h = parse1to3Digits(&pos),
+    if let h = parse1to3Digits(&pos),
       pos + 6 == count,
       bytes[pos] == 58,
       bytes[pos + 1] >= 48 && bytes[pos + 1] <= 53,
@@ -1179,10 +1197,66 @@ final class WorkoutCSV {
       bytes[pos + 3] == 58,
       bytes[pos + 4] >= 48 && bytes[pos + 4] <= 53,
       bytes[pos + 5] >= 48 && bytes[pos + 5] <= 57
-    else { return nil }
-    let m = Int(bytes[pos + 1] - 48) * 10 + Int(bytes[pos + 2] - 48)
-    let s = Int(bytes[pos + 4] - 48) * 10 + Int(bytes[pos + 5] - 48)
-    return Double(h * 3600 + m * 60 + s)
+    {
+      let m = Int(bytes[pos + 1] - 48) * 10 + Int(bytes[pos + 2] - 48)
+      let s = Int(bytes[pos + 4] - 48) * 10 + Int(bytes[pos + 5] - 48)
+      return Double(h * 3600 + m * 60 + s)
+    }
+    var hasNonASCII = false
+    for i in 0..<count where bytes[i] >= 0x80 {
+      hasNonASCII = true
+      break
+    }
+    if hasNonASCII, let text = String(bytes: bytes, encoding: .utf8) {
+      return secondsUnicode(text)
+    }
+    return nil
+  }
+
+  private static func secondsUnicode(_ duration: String) -> Double? {
+    let scalars = Array(duration.unicodeScalars)
+    let count = scalars.count
+    guard count > 0 else { return nil }
+    func parse1to3Digits(_ pos: inout Int) -> Int? {
+      var value = 0
+      var digits = 0
+      while pos < count && digits < 3 {
+        let v = scalars[pos].value
+        guard v >= 48 && v <= 57 else { break }
+        value = value * 10 + Int(v - 48)
+        digits += 1
+        pos += 1
+      }
+      return digits > 0 ? value : nil
+    }
+    var pos = 0
+    var hours = 0
+    var minutes = 0
+    var secs = 0
+    if let h = parse1to3Digits(&pos), pos < count, scalars[pos].value == 104 {
+      hours = h
+      pos += 1
+      while pos < count && scalars[pos].properties.isWhitespace { pos += 1 }
+    } else {
+      pos = 0
+    }
+    let mStart = pos
+    if let m = parse1to3Digits(&pos), pos < count, scalars[pos].value == 109 {
+      minutes = m
+      pos += 1
+      while pos < count && scalars[pos].properties.isWhitespace { pos += 1 }
+    } else {
+      pos = mStart
+    }
+    let sStart = pos
+    if let s = parse1to3Digits(&pos), pos < count, scalars[pos].value == 115 {
+      secs = s
+      pos += 1
+    } else {
+      pos = sStart
+    }
+    guard pos == count else { return nil }
+    return Double(hours * 3600 + minutes * 60 + secs)
   }
 
   static func seconds(_ duration: String) -> Double? {
