@@ -560,9 +560,10 @@ private final class ReaderQueue {
       try FileManager.default.createDirectory(
         at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
       let db = try Database(url.appendingPathExtension("sqlite"))
-      if let existing = try db.load() {
+      let (existing, needsMigration) = try db.loadState()
+      if let existing {
         initial = existing
-        if try db.needsActiveSplitMigration() {
+        if needsMigration {
           try db.save(existing)
         }
       } else if FileManager.default.fileExists(atPath: url.path) {
@@ -739,7 +740,7 @@ private final class ReaderQueue {
   @MainActor func delete(_ ids: [String]) async {
     do {
       try await perform { database in
-        try database.transaction { for id in ids { try database.delete(id) } }
+        try database.delete(ids)
       }
       await refresh()
     } catch { self.error = error.localizedDescription }

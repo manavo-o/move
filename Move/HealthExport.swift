@@ -35,30 +35,56 @@ import SwiftUI
     busy = true
     Task {
       defer { busy = false }
-      issue = nil
-      do { try await Self.drain(store, write: write) } catch { issue = error.localizedDescription }
+      await flushPending(store, check: checkPermission, write: write)
     }
   }
 
-  static func drain(_ store: Store, write: (UUID, Date, Date) async throws -> Void) async throws {
+  func flushPending(
+    _ store: Store,
+    check: () throws -> Void,
+    write: (UUID, Date, Date) async throws -> Void
+  ) async {
+    issue = nil
+    do {
+      try check()
+      try await Self.drain(store, write: write)
+    } catch { issue = error.localizedDescription }
+  }
+
+  static func drain(
+    _ store: Store, chunkSize: Int = 50, write: (UUID, Date, Date) async throws -> Void
+  ) async throws {
     guard let pending = store.healthQueue, !pending.isEmpty else { return }
-    let bounds = try await store.read { try $0.sessionBounds(ids: pending) }
+    var seen = Set<UUID>()
+    var ordered = [UUID]()
+    ordered.reserveCapacity(pending.count)
+    for id in pending where seen.insert(id).inserted {
+      ordered.append(id)
+    }
+    let size = max(1, chunkSize)
     var processed = Set<UUID>()
     var failure: Error?
-    for id in pending {
-      if processed.contains(id) { continue }
-      if let interval = bounds[id] {
-        do {
-          try await write(id, interval.started, interval.ended)
-        } catch {
-          failure = error
-          break
+    var start = 0
+    while start < ordered.count && failure == nil {
+      let end = min(start + size, ordered.count)
+      let chunk = Array(ordered[start..<end])
+      let bounds = try await store.read { try $0.sessionBounds(ids: chunk) }
+      for id in chunk {
+        if let interval = bounds[id] {
+          do {
+            try await write(id, interval.started, interval.ended)
+          } catch {
+            failure = error
+            break
+          }
         }
+        processed.insert(id)
       }
-      processed.insert(id)
-    }
-    if !processed.isEmpty {
-      store.healthQueue?.removeAll { processed.contains($0) }
+      if !processed.isEmpty {
+        store.healthQueue?.removeAll { processed.contains($0) }
+        processed.removeAll(keepingCapacity: true)
+      }
+      start = end
     }
     if let failure { throw failure }
   }
