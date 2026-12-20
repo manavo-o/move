@@ -1,7 +1,7 @@
 import Foundation
 
 enum CompanionAPI {
-  private struct Request: Decodable {
+  struct Request: Decodable, Sendable {
     let method: String
     let id: UUID?
     let name: String?
@@ -10,13 +10,11 @@ enum CompanionAPI {
     let query: String?
     let after: UUID?
     let afterName: String?
+
+    var isWrite: Bool { CompanionAPI.writeMethods.contains(method) }
   }
 
-  private struct MethodHeader: Decodable {
-    let method: String
-  }
-
-  private struct Lift: Decodable {
+  struct Lift: Decodable, Sendable {
     let name: String
     let sets: Int
     let reps: Int
@@ -36,11 +34,67 @@ enum CompanionAPI {
     let terms: [String]
   }
 
-  private static let writeMethods: Set<String> = ["create_routine"]
+  private final class CodecPool: @unchecked Sendable {
+    private static let maxCached = 8
+    private let lock = NSLock()
+    private var encoders = [JSONEncoder]()
+    private var decoders = [JSONDecoder]()
 
-  static func isWriteRequest(_ data: Data) -> Bool {
-    guard let header = try? JSONDecoder().decode(MethodHeader.self, from: data) else { return false }
-    return writeMethods.contains(header.method)
+    func encode<T: Encodable>(_ value: T) throws -> Data {
+      let encoder = takeEncoder()
+      defer { returnEncoder(encoder) }
+      return try encoder.encode(value)
+    }
+
+    func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+      let decoder = takeDecoder()
+      defer { returnDecoder(decoder) }
+      return try decoder.decode(type, from: data)
+    }
+
+    private func takeEncoder() -> JSONEncoder {
+      lock.lock()
+      let encoder = encoders.popLast()
+      lock.unlock()
+      if let encoder { return encoder }
+      let fresh = JSONEncoder()
+      fresh.dateEncodingStrategy = .iso8601
+      return fresh
+    }
+
+    private func returnEncoder(_ encoder: JSONEncoder) {
+      lock.lock()
+      if encoders.count < Self.maxCached {
+        encoders.append(encoder)
+      }
+      lock.unlock()
+    }
+
+    private func takeDecoder() -> JSONDecoder {
+      lock.lock()
+      let decoder = decoders.popLast()
+      lock.unlock()
+      return decoder ?? JSONDecoder()
+    }
+
+    private func returnDecoder(_ decoder: JSONDecoder) {
+      lock.lock()
+      if decoders.count < Self.maxCached {
+        decoders.append(decoder)
+      }
+      lock.unlock()
+    }
+  }
+
+  private static let writeMethods: Set<String> = ["create_routine"]
+  private static let codecs = CodecPool()
+  private static let catalogResponse: Data? = {
+    let entries = ExerciseSearch.index.map { CatalogEntry(name: $0.0, terms: $0.1) }
+    return try? codecs.encode(["entries": entries])
+  }()
+
+  static func decode(_ data: Data) -> Request? {
+    try? codecs.decode(Request.self, from: data)
   }
 
   private static func valid(_ name: String) -> Bool {
@@ -50,34 +104,39 @@ enum CompanionAPI {
   }
 
   static func reply(to data: Data, store: Store, writable: Bool) async -> Data {
-    let encoder = JSONEncoder()
-    encoder.dateEncodingStrategy = .iso8601
+    await reply(to: decode(data), store: store, writable: writable)
+  }
+
+  static func reply(to request: Request?, store: Store, writable: Bool) async -> Data {
     func failure(_ message: String) -> Data {
-      (try? encoder.encode(["error": message])) ?? Data()
+      (try? codecs.encode(["error": message])) ?? Data()
+    }
+    guard let request else {
+      return failure("Invalid request or unavailable journal")
     }
     let hasDatabase = await MainActor.run { store.database != nil }
-    guard let request = try? JSONDecoder().decode(Request.self, from: data),
-      hasDatabase
-    else { return failure("Invalid request or unavailable journal") }
+    guard hasDatabase else {
+      return failure("Invalid request or unavailable journal")
+    }
     do {
       switch request.method {
       case "get_catalog":
-        let entries = ExerciseSearch.index.map { CatalogEntry(name: $0.0, terms: $0.1) }
-        return try encoder.encode(["entries": entries])
+        guard let catalogResponse else { return failure("Journal operation failed") }
+        return catalogResponse
       case "search_catalog":
         let offset = request.offset ?? 0
         guard offset >= 0 else { return failure("Invalid offset") }
         let query = request.query ?? ""
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
           let page = ExerciseSearch.index.dropFirst(offset).prefix(25).map(\.0)
-          return try encoder.encode(["exercises": page])
+          return try codecs.encode(["exercises": page])
         }
         let matches = ExerciseSearch.suggestions(query, known: [:])
-        return try encoder.encode(["exercises": Array(matches.dropFirst(offset).prefix(25))])
+        return try codecs.encode(["exercises": Array(matches.dropFirst(offset).prefix(25))])
       case "search_exercises":
         let query = request.query ?? ""
         if let afterName = request.afterName {
-          return try encoder.encode([
+          return try codecs.encode([
             "exercises": await store.read {
               try $0.summary(matching: query, after: afterName, limit: 25)
             }
@@ -85,14 +144,14 @@ enum CompanionAPI {
         }
         let offset = request.offset ?? 0
         guard offset >= 0 else { return failure("Invalid offset") }
-        return try encoder.encode([
+        return try codecs.encode([
           "exercises": await store.read {
             try $0.summary(matching: query, offset: offset)
           }
         ])
       case "training_totals":
         let totals = await MainActor.run { store.totals }
-        return try encoder.encode(["exercises": totals.count, "sets": totals.values.reduce(0, +)])
+        return try codecs.encode(["exercises": totals.count, "sets": totals.values.reduce(0, +)])
       case "list_routines":
         let offset = request.offset ?? 0
         guard offset >= 0 else { return failure("Invalid offset") }
@@ -101,7 +160,7 @@ enum CompanionAPI {
             RoutineRow(id: $0.id, name: $0.name, exercises: $0.exercises.count)
           }
         }
-        return try encoder.encode(["routines": rows])
+        return try codecs.encode(["routines": rows])
       case "list_workouts":
         let query = request.query ?? ""
         if let after = request.after?.uuidString {
@@ -112,25 +171,24 @@ enum CompanionAPI {
           else {
             return failure("Invalid cursor")
           }
-          return try encoder.encode(["workouts": rows])
+          return try codecs.encode(["workouts": rows])
         }
-        return try encoder.encode([
+        return try codecs.encode([
           "workouts": await store.read {
             try $0.page(after: nil, matching: query)
           }
         ])
       case "get_workout":
         guard let id = request.id else { return failure("Workout not found") }
-        let routineData: Data? = try await MainActor.run {
-          guard let routine = store.routines.first(where: { $0.id == id }) else { return nil }
-          return try encoder.encode(routine)
+        let routine = await MainActor.run {
+          store.routines.first(where: { $0.id == id })
         }
-        if let routineData {
-          return routineData
+        if let routine {
+          return try codecs.encode(routine)
         }
         guard let workout = try await store.read({ try $0.workout(id: id.uuidString) })
         else { return failure("Workout not found") }
-        return try encoder.encode(workout)
+        return try codecs.encode(workout)
       case "create_routine":
         guard writable else { return failure("Write access is off on iPhone") }
         guard let name = request.name, valid(name), let lifts = request.exercises,
@@ -156,7 +214,7 @@ enum CompanionAPI {
               })
           })
         try await store.addRoutine(routine)
-        return try encoder.encode(RoutineRow(id: routine.id, name: name, exercises: lifts.count))
+        return try codecs.encode(RoutineRow(id: routine.id, name: name, exercises: lifts.count))
       default: return failure("Unknown method")
       }
     } catch { return failure("Journal operation failed") }

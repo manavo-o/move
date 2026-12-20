@@ -71,9 +71,32 @@ struct RoutineImport {
     text.split(whereSeparator: \.isNewline).compactMap(parseLine)
   }
 
-  private static func defaultRespond(_ text: String) async throws -> [Item] {
-    let session = LanguageModelSession(instructions: extractInstructions)
-    return try await session.respond(to: text, generating: RoutineImport.self).content.exercises
+  private static let maxSessionBatches = 4
+
+  private final class SessionExtractor {
+    private var session: LanguageModelSession?
+    private var calls = 0
+
+    func respond(_ text: String) async throws -> [Item] {
+      if session == nil || calls >= RoutineImport.maxSessionBatches {
+        let next = LanguageModelSession(instructions: RoutineImport.extractInstructions)
+        next.prewarm()
+        session = next
+        calls = 0
+      }
+      guard let active = session else {
+        throw DatabaseError(errorDescription: "Apple Intelligence session unavailable.")
+      }
+      do {
+        let items = try await active.respond(to: text, generating: RoutineImport.self).content.exercises
+        calls += 1
+        return items
+      } catch {
+        session = nil
+        calls = 0
+        throw error
+      }
+    }
   }
 
   private static func extractUnparsed(
@@ -133,7 +156,8 @@ struct RoutineImport {
   }
 
   static func extract(_ lines: ArraySlice<Substring>, parsed: Parsed? = nil) async throws -> [Item] {
-    try await extract(lines, parsed: parsed, respond: defaultRespond)
+    let extractor = SessionExtractor()
+    return try await extract(lines, parsed: parsed, respond: extractor.respond)
   }
 
   static func convert(_ items: [Item], pounds defaultPounds: Bool) -> [Exercise] {

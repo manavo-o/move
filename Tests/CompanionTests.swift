@@ -39,15 +39,31 @@ final class CompanionTests: XCTestCase {
     let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite")) }
     let store = Store(url: url)
-    XCTAssertTrue(CompanionAPI.isWriteRequest(Data(#"{"method":"create_routine"}"#.utf8)))
-    XCTAssertFalse(CompanionAPI.isWriteRequest(Data(#"{"method":"list_workouts"}"#.utf8)))
-    XCTAssertFalse(CompanionAPI.isWriteRequest(Data("not-json".utf8)))
+    XCTAssertEqual(CompanionAPI.decode(Data(#"{"method":"create_routine"}"#.utf8))?.isWrite, true)
+    XCTAssertEqual(CompanionAPI.decode(Data(#"{"method":"list_workouts"}"#.utf8))?.isWrite, false)
+    XCTAssertNil(CompanionAPI.decode(Data("not-json".utf8)))
 
     let catalogData = await CompanionAPI.reply(
       to: Data(#"{"method":"get_catalog"}"#.utf8), store: store, writable: false)
     let catalogObj = try JSONSerialization.jsonObject(with: catalogData) as? [String: Any]
     let entries = try XCTUnwrap(catalogObj?["entries"] as? [[String: Any]])
     XCTAssertEqual(entries.count, ExerciseSearch.index.count)
+    let cachedCatalogData = await CompanionAPI.reply(
+      to: CompanionAPI.decode(Data(#"{"method":"get_catalog"}"#.utf8)), store: store, writable: false)
+    XCTAssertEqual(cachedCatalogData, catalogData)
+
+    let invalidData = await CompanionAPI.reply(to: nil, store: store, writable: false)
+    let invalidObj = try JSONSerialization.jsonObject(with: invalidData) as? [String: Any]
+    XCTAssertNotNil(invalidObj?["error"])
+
+    let savedRoutine = Workout.routine("Saved Routine", ["Squat"])
+    try await store.addRoutine(savedRoutine)
+    let routineData = await CompanionAPI.reply(
+      to: Data(#"{"method":"get_workout","id":"\#(savedRoutine.id.uuidString)"}"#.utf8),
+      store: store, writable: false)
+    let routineObj = try JSONSerialization.jsonObject(with: routineData) as? [String: Any]
+    XCTAssertEqual(routineObj?["id"] as? String, savedRoutine.id.uuidString)
+    XCTAssertEqual(routineObj?["name"] as? String, "Saved Routine")
 
     let pageData = await CompanionAPI.reply(
       to: Data(#"{"method":"search_catalog","query":"","offset":0}"#.utf8),

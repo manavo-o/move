@@ -57,16 +57,16 @@ _cache_lock = threading.Lock()
 _cached_version: tuple[str, int, int, int] | None = None
 _cached_config: tuple[str, int, bytes, AESGCM] | None = None
 _pool_lock = threading.Lock()
-_pooled: _Connection | None = None
+_pool: list[_Connection] = []
+_pool_version: tuple[str, int, int, int] | None = None
 _concurrency = threading.BoundedSemaphore(MAX_CONCURRENCY)
 
 
 def close_pool() -> None:
-    global _pooled
     with _pool_lock:
-        conn = _pooled
-        _pooled = None
-    if conn is not None:
+        conns = _pool[:]
+        _pool.clear()
+    for conn in conns:
         conn.close()
 
 
@@ -94,9 +94,9 @@ def pairing_version() -> tuple[str, int, int, int]:
 
 
 def _load_config() -> tuple[tuple[str, int, int, int], str, int, bytes, AESGCM]:
-    global _cached_version, _cached_config, _pooled
+    global _cached_version, _cached_config, _pool_version
     version = pairing_version()
-    stale = None
+    stale: list[_Connection] = []
     with _cache_lock:
         if _cached_version == version and _cached_config is not None:
             return (version, *_cached_config)
@@ -109,11 +109,16 @@ def _load_config() -> tuple[tuple[str, int, int, int], str, int, bytes, AESGCM]:
         _cached_version = version
         _cached_config = (host, port, key, cipher)
         with _pool_lock:
-            if _pooled is not None and _pooled.version != version:
-                stale = _pooled
-                _pooled = None
-    if stale is not None:
-        stale.close()
+            _pool_version = version
+            kept: list[_Connection] = []
+            for conn in _pool:
+                if conn.version != version:
+                    stale.append(conn)
+                else:
+                    kept.append(conn)
+            _pool[:] = kept
+    for conn in stale:
+        conn.close()
     return (version, host, port, key, cipher)
 
 
@@ -190,34 +195,33 @@ def _transact(conn: _Connection, cipher: AESGCM, payload: bytes, deadline: float
 
 
 def _take_pooled(version: tuple[str, int, int, int], host: str, port: int, key: bytes) -> _Connection | None:
-    global _pooled
-    stale = None
+    stale: list[_Connection] = []
+    chosen: _Connection | None = None
     with _pool_lock:
-        conn = _pooled
-        _pooled = None
-    if conn is None:
-        return None
-    if (
-        conn.version == version
-        and conn.host == host
-        and conn.port == port
-        and conn.key == key
-        and conn.seq < MAX_REQUESTS_PER_CONN
-    ):
-        return conn
-    stale = conn
-    stale.close()
-    return None
+        while _pool:
+            conn = _pool.pop()
+            if (
+                conn.version == version
+                and conn.host == host
+                and conn.port == port
+                and conn.key == key
+                and conn.seq < MAX_REQUESTS_PER_CONN
+            ):
+                chosen = conn
+                break
+            stale.append(conn)
+    for conn in stale:
+        conn.close()
+    return chosen
 
 
 def _return_pooled(conn: _Connection) -> None:
-    global _pooled
     if conn.seq >= MAX_REQUESTS_PER_CONN:
         conn.close()
         return
     with _pool_lock:
-        if _pooled is None:
-            _pooled = conn
+        if conn.version == _pool_version and len(_pool) < MAX_CONCURRENCY:
+            _pool.append(conn)
             return
     conn.close()
 
@@ -276,7 +280,7 @@ def _run_exchange(
 
 
 def pair() -> None:
-    global _cached_version, _cached_config
+    global _cached_version, _cached_config, _pool_version
     code = getpass.getpass("Paste the code from Move (hidden): ").strip()
     exchange(code, {"method": "list_routines"})
     PAIRING.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -288,7 +292,12 @@ def pair() -> None:
     with _cache_lock:
         _cached_version = None
         _cached_config = None
-    close_pool()
+        with _pool_lock:
+            _pool_version = None
+            conns = _pool[:]
+            _pool.clear()
+    for conn in conns:
+        conn.close()
     print("Connected to Move. Keep the MCP Companion screen open.")
 
 
