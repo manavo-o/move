@@ -1414,6 +1414,27 @@ extension JournalTests {
     } catch is CancellationError {}
     XCTAssertEqual(seen, Array(queued.prefix(3)))
     XCTAssertEqual(store.healthQueue, Array(queued.suffix(2)))
+
+    exporter.disable(store)
+    var checkCalls = 0
+    await exporter.flushPending(
+      store,
+      check: {
+        checkCalls += 1
+        throw DatabaseError(errorDescription: "Permission revoked")
+      },
+      write: { _, _, _ in writes += 1 })
+    XCTAssertEqual(checkCalls, 0)
+    XCTAssertNil(exporter.issue)
+
+    store.healthQueue = queued
+    var disabledSeen = [UUID]()
+    try await HealthExport.drain(store, chunkSize: 2) { id, _, _ in
+      disabledSeen.append(id)
+      if disabledSeen.count == 1 { exporter.disable(store) }
+    }
+    XCTAssertEqual(disabledSeen, Array(queued.prefix(2)))
+    XCTAssertNil(store.healthQueue)
   }
 
   func testStagingModeAndFinishStagingParity() throws {
