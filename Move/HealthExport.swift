@@ -44,6 +44,7 @@ import SwiftUI
     check: () throws -> Void,
     write: (UUID, Date, Date) async throws -> Void
   ) async {
+    guard store.healthQueue?.first != nil else { return }
     issue = nil
     do {
       try check()
@@ -66,9 +67,11 @@ import SwiftUI
     var failure: Error?
     var start = 0
     while start < ordered.count && failure == nil {
+      guard store.healthQueue?.first != nil else { break }
       let end = min(start + size, ordered.count)
       let chunk = Array(ordered[start..<end])
       let bounds = try await store.read { try $0.sessionBounds(ids: chunk) }
+      guard store.healthQueue?.first != nil else { break }
       for id in chunk {
         if let interval = bounds[id] {
           do {

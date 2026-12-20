@@ -517,7 +517,7 @@ final class Database {
           SELECT DISTINCT l.name FROM lift l
           JOIN liftSummary s ON s.name = l.name
           WHERE l.sessionID IN (\(marks))
-            AND ((s.bestKg > 0 AND l.weight >= s.bestKg) OR (s.bestReps > 0 AND l.reps >= s.bestReps))
+            AND ((s.bestKg != 0 AND l.weight >= s.bestKg) OR (s.bestReps != 0 AND l.reps >= s.bestReps))
           """,
           args, cache: false
         ) { row in
@@ -716,17 +716,24 @@ final class Database {
         let chunk = Array(keys[index..<end])
         let marks = Self.placeholders(chunk.count)
         try query(
-          "SELECT id, json_extract(payload, '$.started'), json_extract(payload, '$.ended') FROM session WHERE id IN (\(marks))",
+          """
+          SELECT id,
+            json_extract(payload, '$.started'),
+            json_extract(payload, '$.ended'),
+            CASE WHEN json_type(payload, '$.started') IN ('real','integer') THEN 1 ELSE 0 END,
+            CASE WHEN json_type(payload, '$.ended') IN ('real','integer') THEN 1
+                 WHEN json_type(payload, '$.ended') IS NULL THEN -1
+                 ELSE 0 END
+          FROM session WHERE id IN (\(marks))
+          """,
           chunk.map(BindValue.text), cache: false
         ) { row in
           let idString = text(row, 0)
           guard let id = byString[idString] else { return }
-          let startedType = sqlite3_column_type(row, 1)
-          let endedType = sqlite3_column_type(row, 2)
-          if endedType == SQLITE_NULL { return }
-          let startedNumeric = startedType == SQLITE_FLOAT || startedType == SQLITE_INTEGER
-          let endedNumeric = endedType == SQLITE_FLOAT || endedType == SQLITE_INTEGER
-          if startedNumeric && endedNumeric {
+          let startedKind = sqlite3_column_int64(row, 3)
+          let endedKind = sqlite3_column_int64(row, 4)
+          if endedKind == -1 { return }
+          if startedKind == 1 && endedKind == 1 {
             bounds[id] = (
               started: Date(timeIntervalSinceReferenceDate: sqlite3_column_double(row, 1)),
               ended: Date(timeIntervalSinceReferenceDate: sqlite3_column_double(row, 2))
@@ -930,7 +937,7 @@ final class Database {
           let index = Int((time - start) / span * scale)
           let date = Date(timeIntervalSince1970: time)
           let weight = sqlite3_column_double(row, 1)
-          if weight > 0 { hasWeight = true }
+          if weight != 0 { hasWeight = true }
           weights.add(date: date, value: weight, bucket: index)
           reps.add(date: date, value: sqlite3_column_double(row, 2), bucket: index)
         }
