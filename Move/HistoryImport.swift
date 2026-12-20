@@ -77,6 +77,80 @@ struct HistoryRecord: Codable, Equatable {
     return true
   }
 
+  static func workoutsMatch(_ lhs: Workout, _ rhs: Workout) throws -> Bool {
+    guard let lhsEnd = lhs.ended, lhs.started <= lhsEnd,
+      let rhsEnd = rhs.ended, rhs.started <= rhsEnd
+    else {
+      throw DatabaseError(errorDescription: "Check the workout start and end times.")
+    }
+    guard lhs.id == rhs.id, lhs.name == rhs.name,
+      lhs.started.timeIntervalSinceReferenceDate == rhs.started.timeIntervalSinceReferenceDate,
+      lhsEnd.timeIntervalSinceReferenceDate == rhsEnd.timeIntervalSinceReferenceDate,
+      lhs.exercises.count == rhs.exercises.count
+    else { return false }
+    for index in lhs.exercises.indices {
+      let lhsLift = lhs.exercises[index]
+      let rhsLift = rhs.exercises[index]
+      guard lhsLift.name == rhsLift.name,
+        lhsLift.historyName == rhsLift.historyName,
+        lhsLift.historyStart?.timeIntervalSinceReferenceDate
+          == rhsLift.historyStart?.timeIntervalSinceReferenceDate,
+        lhsLift.sets.count == rhsLift.sets.count
+      else { return false }
+      for setIndex in lhsLift.sets.indices {
+        let lhsSet = lhsLift.sets[setIndex]
+        let rhsSet = rhsLift.sets[setIndex]
+        guard lhsSet.weight == rhsSet.weight, lhsSet.reps == rhsSet.reps,
+          lhsSet.target == rhsSet.target
+        else { return false }
+      }
+    }
+    return true
+  }
+
+  private static func mix64(_ value: UInt64) -> UInt64 {
+    var x = value
+    x = (x ^ (x >> 30)) &* 0xbf58_476d_1ce4_e5b9
+    x = (x ^ (x >> 27)) &* 0x94d0_49bb_1331_11eb
+    return x ^ (x >> 31)
+  }
+
+  private static func permute56(_ value: UInt64) -> UInt64 {
+    let mask: UInt64 = 0x00ff_ffff_ffff_ffff
+    var x = value & mask
+    x = (x ^ (x >> 28)) &* 0x00a2_b9c7_d3e5_f123 & mask
+    return (x ^ (x >> 28)) & mask
+  }
+
+  private static func derivedUUID(from base: UUID, exercise: Int, set: Int?) -> UUID {
+    let tag: UInt64
+    if let set {
+      tag = (UInt64(set) << 8) | (UInt64(exercise) << 1)
+    } else {
+      tag = (UInt64(exercise) << 1) | 1
+    }
+    var source = base.uuid
+    return withUnsafeBytes(of: &source) { raw -> UUID in
+      let lo = raw.loadUnaligned(fromByteOffset: 0, as: UInt64.self)
+      let hi = raw.loadUnaligned(fromByteOffset: 8, as: UInt64.self)
+      let a = mix64(lo ^ tag).bigEndian
+      let p = permute56(hi ^ tag)
+      let b = ((mix64(hi ^ (tag &* 0x9e37_79b9_7f4a_7c15) ^ a) & 0xff00_0000_0000_0000) | p)
+        .bigEndian
+      var out = (
+        UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+        UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0)
+      )
+      withUnsafeMutableBytes(of: &out) { dst in
+        dst.storeBytes(of: a, toByteOffset: 0, as: UInt64.self)
+        dst.storeBytes(of: b, toByteOffset: 8, as: UInt64.self)
+        dst[6] = (dst[6] & 0x0f) | 0x80
+        dst[8] = (dst[8] & 0x3f) | 0x80
+      }
+      return UUID(uuid: out)
+    }
+  }
+
   func workout() throws -> Workout {
     let started = try restoredDate(self.started, startedReferenceSeconds)
     let ended = try restoredDate(self.ended, endedReferenceSeconds)
@@ -84,11 +158,14 @@ struct HistoryRecord: Codable, Equatable {
     guard started <= ended else { throw DatabaseError(errorDescription: "Check workout dates.") }
     return Workout(
       id: id, name: name,
-      exercises: exercises.map { lift in
+      exercises: exercises.enumerated().map { exerciseIndex, lift in
         Exercise(
+          id: Self.derivedUUID(from: id, exercise: exerciseIndex, set: nil),
           name: lift.name,
-          sets: lift.sets.map {
-            Entry(weight: $0.kg, reps: $0.reps, done: true, target: $0.target)
+          sets: lift.sets.enumerated().map { setIndex, set in
+            Entry(
+              id: Self.derivedUUID(from: id, exercise: exerciseIndex, set: setIndex),
+              weight: set.kg, reps: set.reps, done: true, target: set.target)
           },
           historyName: lift.historyName,
           historyStart: lift.historyStartReferenceSeconds.map(
@@ -97,30 +174,47 @@ struct HistoryRecord: Codable, Equatable {
       }, started: started, ended: ended)
   }
 
-  func validate() throws {
-    func validName(_ value: String) -> Bool {
-      let utf8 = value.utf8
-      if utf8.isEmpty { return false }
-      var hasNonWhitespace = false
-      var hasNonASCII = false
-      for byte in utf8 {
-        if byte < 0x20 || byte == 0x7F { return false }
-        if byte >= 0x80 {
-          hasNonASCII = true
-        } else if byte > 0x20 {
-          hasNonWhitespace = true
-        }
+  static func isValidName(_ value: String) -> Bool {
+    let utf8 = value.utf8
+    if utf8.isEmpty { return false }
+    var hasNonWhitespace = false
+    var hasNonASCII = false
+    for byte in utf8 {
+      if byte < 0x20 || byte == 0x7F { return false }
+      if byte >= 0x80 {
+        hasNonASCII = true
+      } else if byte > 0x20 {
+        hasNonWhitespace = true
       }
-      if !hasNonASCII {
-        return hasNonWhitespace && utf8.count <= 200
-      }
-      return (1...200).contains(value.count)
-        && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        && value.rangeOfCharacter(from: .controlCharacters) == nil
     }
-    guard validName(name), started <= ended, (1...80).contains(exercises.count),
+    if !hasNonASCII {
+      return hasNonWhitespace && utf8.count <= 200
+    }
+    return (1...200).contains(value.count)
+      && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && value.rangeOfCharacter(from: .controlCharacters) == nil
+  }
+
+  static func validate(_ workout: Workout) throws {
+    guard let end = workout.ended, workout.started <= end else {
+      throw DatabaseError(errorDescription: "Check the workout start and end times.")
+    }
+    guard isValidName(workout.name), (1...80).contains(workout.exercises.count),
+      workout.exercises.allSatisfy({ lift in
+        isValidName(lift.name) && (lift.historyName.map(isValidName) ?? true)
+          && (1...50).contains(lift.sets.count)
+          && lift.sets.allSatisfy {
+            (0...100_000).contains($0.weight) && (1...9999).contains($0.reps)
+              && ($0.target?.isValid ?? true)
+          }
+      })
+    else { throw DatabaseError(errorDescription: "Check names, dates, sets, weights and reps.") }
+  }
+
+  func validate() throws {
+    guard Self.isValidName(name), started <= ended, (1...80).contains(exercises.count),
       exercises.allSatisfy({ lift in
-        validName(lift.name) && (lift.historyName.map(validName) ?? true)
+        Self.isValidName(lift.name) && (lift.historyName.map(Self.isValidName) ?? true)
           && (1...50).contains(lift.sets.count)
           && lift.sets.allSatisfy {
             (0...100_000).contains($0.kg) && (1...9999).contains($0.reps)
@@ -263,7 +357,44 @@ struct HistoryImport {
                   break
                 }
                 let end = base.distance(to: offset.assumingMemoryBound(to: UInt8.self))
-                if end > pos { line.append(base + pos, count: end - pos) }
+                let sliceLen = end - pos
+                if line.isEmpty && !quoted && detected {
+                  guard sliceLen <= HistoryRecord.byteLimit else {
+                    number += 1
+                    throw DatabaseError(errorDescription: "Record exceeds 256 KiB.")
+                  }
+                  if number & 255 == 0 { try Task.checkCancellation() }
+                  var lineQuoted = false
+                  var allASCIIWhitespace = true
+                  var i = pos
+                  while i < end {
+                    let b = base[i]
+                    if b == 34 {
+                      lineQuoted.toggle()
+                      allASCIIWhitespace = false
+                    } else if b != 9 && b != 13 && b != 32 {
+                      allASCIIWhitespace = false
+                    }
+                    i += 1
+                  }
+                  if lineQuoted {
+                    line.append(base + pos, count: sliceLen)
+                    line.append(10)
+                    quoted = true
+                    scanned = line.count
+                  } else {
+                    number += 1
+                    if !allASCIIWhitespace {
+                      let slice = UnsafeBufferPointer(start: base + pos, count: sliceLen)
+                      if let session = try csv?.append(utf8: slice) {
+                        try save(session)
+                      }
+                    }
+                  }
+                  pos = end + 1
+                  continue
+                }
+                if sliceLen > 0 { line.append(base + pos, count: sliceLen) }
                 guard line.count <= HistoryRecord.byteLimit else {
                   number += 1
                   throw DatabaseError(errorDescription: "Record exceeds 256 KiB.")

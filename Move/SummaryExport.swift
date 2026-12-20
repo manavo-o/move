@@ -44,6 +44,7 @@ struct SummaryExport: View {
         isPresented: $exporting, document: document, contentType: .json,
         defaultFilename: "Move Summary"
       ) { result in
+        document = nil
         if case .failure(let failure) = result { error = failure.localizedDescription }
       }
       if let error { Text(error).foregroundStyle(.secondary) }
