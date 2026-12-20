@@ -57,43 +57,66 @@ final class Database {
     if isOperationCancelled { throw CancellationError() }
   }
 
-  init(_ url: URL, reader: Bool = false) throws {
+  private static let schemaVersion: Int64 = 3
+
+  init(_ url: URL, reader: Bool = false, staging: Bool = false) throws {
     self.url = url
     let flags = reader ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
     guard sqlite3_open_v2(url.path, &connection, flags, nil) == SQLITE_OK else { throw failure }
     sqlite3_busy_timeout(connection, 1500)
     if reader { return }
-    try execute(
-      """
-      PRAGMA journal_mode=WAL;
-      PRAGMA synchronous=NORMAL;
-      PRAGMA foreign_keys=ON;
-      CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS session(
-          id TEXT PRIMARY KEY, name TEXT NOT NULL, ended REAL NOT NULL,
-          exercises INTEGER, sets INTEGER, payload TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS chronology ON session(ended DESC,id DESC);
-      CREATE INDEX IF NOT EXISTS byRoutine ON session(name,ended DESC);
-      CREATE TABLE IF NOT EXISTS lift(
-          sessionID TEXT REFERENCES session(id) ON DELETE CASCADE, name TEXT NOT NULL,
-          ended REAL, weight REAL, reps INTEGER, sets INTEGER, PRIMARY KEY(sessionID,name)
-      );
-      CREATE INDEX IF NOT EXISTS series ON lift(name,ended,weight,reps);
-      CREATE TABLE IF NOT EXISTS liftAlias(
-          sessionID TEXT REFERENCES session(id) ON DELETE CASCADE, name TEXT NOT NULL,
-          PRIMARY KEY(sessionID,name)
-      );
-      CREATE TABLE IF NOT EXISTS totals(name TEXT PRIMARY KEY, sets INTEGER);
-      CREATE TABLE IF NOT EXISTS liftSummary(
-          name TEXT PRIMARY KEY, sets INTEGER NOT NULL, sessions INTEGER NOT NULL,
-          bestKg REAL NOT NULL, bestReps INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS routineSummary(name TEXT PRIMARY KEY, count INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS aliasSummary(name TEXT PRIMARY KEY, count INTEGER NOT NULL);
-      """)
-    if try integer("PRAGMA user_version") < 2 {
-      try transaction {
+    if staging {
+      try execute(
+        """
+        PRAGMA journal_mode=OFF;
+        PRAGMA synchronous=OFF;
+        CREATE TABLE IF NOT EXISTS session(
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, ended REAL NOT NULL,
+            exercises INTEGER, sets INTEGER, payload TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS lift(
+            sessionID TEXT, name TEXT NOT NULL,
+            ended REAL, weight REAL, reps INTEGER, sets INTEGER, PRIMARY KEY(sessionID,name)
+        );
+        CREATE TABLE IF NOT EXISTS liftAlias(
+            sessionID TEXT, name TEXT NOT NULL,
+            PRIMARY KEY(sessionID,name)
+        );
+        """)
+      return
+    }
+    try execute("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
+    let version = try integer("PRAGMA user_version")
+    guard version < Self.schemaVersion else { return }
+    try execute("PRAGMA journal_mode=WAL;")
+    try transaction {
+      try execute(
+        """
+        CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS session(
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, ended REAL NOT NULL,
+            exercises INTEGER, sets INTEGER, payload TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS chronology ON session(ended DESC,id DESC);
+        CREATE INDEX IF NOT EXISTS byRoutine ON session(name,ended DESC);
+        CREATE TABLE IF NOT EXISTS lift(
+            sessionID TEXT REFERENCES session(id) ON DELETE CASCADE, name TEXT NOT NULL,
+            ended REAL, weight REAL, reps INTEGER, sets INTEGER, PRIMARY KEY(sessionID,name)
+        );
+        CREATE INDEX IF NOT EXISTS series ON lift(name,ended,weight,reps);
+        CREATE TABLE IF NOT EXISTS liftAlias(
+            sessionID TEXT REFERENCES session(id) ON DELETE CASCADE, name TEXT NOT NULL,
+            PRIMARY KEY(sessionID,name)
+        );
+        CREATE INDEX IF NOT EXISTS aliasName ON liftAlias(name,sessionID);
+        CREATE TABLE IF NOT EXISTS liftSummary(
+            name TEXT PRIMARY KEY, sets INTEGER NOT NULL, sessions INTEGER NOT NULL,
+            bestKg REAL NOT NULL, bestReps INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS routineSummary(name TEXT PRIMARY KEY, count INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS aliasSummary(name TEXT PRIMARY KEY, count INTEGER NOT NULL);
+        """)
+      if version < 2 {
         try execute(
           """
           DELETE FROM liftSummary;
@@ -103,60 +126,52 @@ final class Database {
           INSERT INTO routineSummary SELECT name, COUNT(*) FROM session GROUP BY name;
           DELETE FROM aliasSummary;
           INSERT INTO aliasSummary SELECT name, COUNT(*) FROM liftAlias GROUP BY name;
-          PRAGMA user_version = 2;
           """)
       }
+      try execute(
+        """
+        DROP TRIGGER IF EXISTS accumulate;
+        DROP TRIGGER IF EXISTS subtract;
+        DROP TABLE IF EXISTS totals;
+        DROP TRIGGER IF EXISTS liftSummaryDelete;
+        CREATE TRIGGER IF NOT EXISTS liftSummaryInsert AFTER INSERT ON lift BEGIN
+            INSERT INTO liftSummary VALUES(NEW.name,NEW.sets,1,NEW.weight,NEW.reps)
+            ON CONFLICT(name) DO UPDATE SET
+              sets=sets+NEW.sets,
+              sessions=sessions+1,
+              bestKg=MAX(bestKg,NEW.weight),
+              bestReps=MAX(bestReps,NEW.reps);
+        END;
+        CREATE TRIGGER liftSummaryDelete AFTER DELETE ON lift BEGIN
+            UPDATE liftSummary SET
+              sets=sets-OLD.sets,
+              sessions=sessions-1
+            WHERE name=OLD.name;
+            DELETE FROM liftSummary WHERE name=OLD.name AND sessions<=0;
+        END;
+        CREATE TRIGGER IF NOT EXISTS routineSummaryInsert AFTER INSERT ON session BEGIN
+            INSERT INTO routineSummary VALUES(NEW.name,1)
+            ON CONFLICT(name) DO UPDATE SET count=count+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS routineSummaryDelete AFTER DELETE ON session BEGIN
+            UPDATE routineSummary SET count=count-1 WHERE name=OLD.name;
+            DELETE FROM routineSummary WHERE name=OLD.name AND count<=0;
+        END;
+        CREATE TRIGGER IF NOT EXISTS aliasSummaryInsert AFTER INSERT ON liftAlias BEGIN
+            INSERT INTO aliasSummary VALUES(NEW.name,1)
+            ON CONFLICT(name) DO UPDATE SET count=count+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS aliasSummaryDelete AFTER DELETE ON liftAlias BEGIN
+            UPDATE aliasSummary SET count=count-1 WHERE name=OLD.name;
+            DELETE FROM aliasSummary WHERE name=OLD.name AND count<=0;
+        END;
+        PRAGMA user_version = 3;
+        """)
     }
-    try execute(
-      """
-      CREATE TRIGGER IF NOT EXISTS accumulate AFTER INSERT ON lift BEGIN
-          INSERT INTO totals VALUES(NEW.name,NEW.sets)
-          ON CONFLICT(name) DO UPDATE SET sets=sets+NEW.sets;
-      END;
-      CREATE TRIGGER IF NOT EXISTS subtract AFTER DELETE ON lift BEGIN
-          UPDATE totals SET sets=sets-OLD.sets WHERE name=OLD.name;
-          DELETE FROM totals WHERE name=OLD.name AND sets=0;
-      END;
-      CREATE TRIGGER IF NOT EXISTS liftSummaryInsert AFTER INSERT ON lift BEGIN
-          INSERT INTO liftSummary VALUES(NEW.name,NEW.sets,1,NEW.weight,NEW.reps)
-          ON CONFLICT(name) DO UPDATE SET
-            sets=sets+NEW.sets,
-            sessions=sessions+1,
-            bestKg=MAX(bestKg,NEW.weight),
-            bestReps=MAX(bestReps,NEW.reps);
-      END;
-      CREATE TRIGGER IF NOT EXISTS liftSummaryDelete AFTER DELETE ON lift BEGIN
-          UPDATE liftSummary SET
-            sets=sets-OLD.sets,
-            sessions=sessions-1,
-            bestKg=CASE
-              WHEN OLD.weight>=bestKg THEN COALESCE((SELECT MAX(weight) FROM lift WHERE name=OLD.name),0)
-              ELSE bestKg
-            END,
-            bestReps=CASE
-              WHEN OLD.reps>=bestReps THEN COALESCE((SELECT MAX(reps) FROM lift WHERE name=OLD.name),0)
-              ELSE bestReps
-            END
-          WHERE name=OLD.name;
-          DELETE FROM liftSummary WHERE name=OLD.name AND sessions<=0;
-      END;
-      CREATE TRIGGER IF NOT EXISTS routineSummaryInsert AFTER INSERT ON session BEGIN
-          INSERT INTO routineSummary VALUES(NEW.name,1)
-          ON CONFLICT(name) DO UPDATE SET count=count+1;
-      END;
-      CREATE TRIGGER IF NOT EXISTS routineSummaryDelete AFTER DELETE ON session BEGIN
-          UPDATE routineSummary SET count=count-1 WHERE name=OLD.name;
-          DELETE FROM routineSummary WHERE name=OLD.name AND count<=0;
-      END;
-      CREATE TRIGGER IF NOT EXISTS aliasSummaryInsert AFTER INSERT ON liftAlias BEGIN
-          INSERT INTO aliasSummary VALUES(NEW.name,1)
-          ON CONFLICT(name) DO UPDATE SET count=count+1;
-      END;
-      CREATE TRIGGER IF NOT EXISTS aliasSummaryDelete AFTER DELETE ON liftAlias BEGIN
-          UPDATE aliasSummary SET count=count-1 WHERE name=OLD.name;
-          DELETE FROM aliasSummary WHERE name=OLD.name AND count<=0;
-      END;
-      """)
+  }
+
+  func finishStaging() throws {
+    try execute("CREATE INDEX IF NOT EXISTS chronology ON session(ended DESC,id DESC);")
   }
 
   deinit {
@@ -346,28 +361,35 @@ final class Database {
   }
 
   func load() throws -> Journal? {
+    try loadState().journal
+  }
+
+  func loadState() throws -> (journal: Journal?, needsActiveSplitMigration: Bool) {
     var journal: Journal?
+    var hasBase = false
     var hasActiveRow = false
     var activeOverride: Workout?
     try query("SELECT id, payload FROM state WHERE id IN (1, 2) ORDER BY id") { row in
       let id = sqlite3_column_int64(row, 0)
       if id == 1 {
+        hasBase = true
         journal = try decodePayload(Journal.self, row, 1)
       } else if id == 2 {
         hasActiveRow = true
         activeOverride = try decodePayload(Workout?.self, row, 1)
       }
     }
+    let needsMigration = hasBase && !hasActiveRow
     if var loaded = journal {
       if hasActiveRow { loaded.active = activeOverride }
-      return loaded
+      return (loaded, needsMigration)
     }
     if hasActiveRow {
       var loaded = Journal()
       loaded.active = activeOverride
-      return loaded
+      return (loaded, needsMigration)
     }
-    return nil
+    return (nil, needsMigration)
   }
 
   func needsActiveSplitMigration() throws -> Bool {
@@ -414,6 +436,15 @@ final class Database {
   }
 
   func forEachWorkout(_ visit: (Workout) throws -> Void) throws {
+    let previousMmap = try integer("PRAGMA mmap_size")
+    if previousMmap < 67_108_864 {
+      try execute("PRAGMA mmap_size=67108864;")
+    }
+    defer {
+      if previousMmap < 67_108_864 {
+        try? execute("PRAGMA mmap_size=\(previousMmap);")
+      }
+    }
     try withCancellationHandler {
       try query("SELECT payload FROM session ORDER BY ended, id") { row in
         try checkCancellation()
@@ -466,7 +497,66 @@ final class Database {
   }
 
   func delete(_ id: String) throws {
-    try query("DELETE FROM session WHERE id=?", [.text(id)])
+    try delete([id])
+  }
+
+  func delete(_ ids: [String]) throws {
+    guard !ids.isEmpty else { return }
+    let unique = Array(Set(ids))
+    let runDelete: () throws -> Void = {
+      var affectedLifts = Set<String>()
+      let chunkSize = 500
+      var index = 0
+      while index < unique.count {
+        let end = min(index + chunkSize, unique.count)
+        let chunk = Array(unique[index..<end])
+        let marks = Self.placeholders(chunk.count)
+        let args = chunk.map(BindValue.text)
+        try self.query(
+          """
+          SELECT DISTINCT l.name FROM lift l
+          JOIN liftSummary s ON s.name = l.name
+          WHERE l.sessionID IN (\(marks))
+            AND ((s.bestKg > 0 AND l.weight >= s.bestKg) OR (s.bestReps > 0 AND l.reps >= s.bestReps))
+          """,
+          args, cache: false
+        ) { row in
+          affectedLifts.insert(self.text(row))
+        }
+        try self.query("DELETE FROM session WHERE id IN (\(marks))", args, cache: false)
+        index = end
+      }
+      guard !affectedLifts.isEmpty else { return }
+      let names = Array(affectedLifts)
+      var nameIndex = 0
+      while nameIndex < names.count {
+        let end = min(nameIndex + chunkSize, names.count)
+        let chunk = Array(names[nameIndex..<end])
+        let marks = Self.placeholders(chunk.count)
+        var updates = [(name: String, bestKg: Double, bestReps: Int64)]()
+        try self.query(
+          "SELECT name, COALESCE(MAX(weight), 0), COALESCE(MAX(reps), 0) FROM lift WHERE name IN (\(marks)) GROUP BY name",
+          chunk.map(BindValue.text), cache: false
+        ) { row in
+          updates.append((
+            self.text(row, 0),
+            sqlite3_column_double(row, 1),
+            sqlite3_column_int64(row, 2)
+          ))
+        }
+        for update in updates {
+          try self.query(
+            "UPDATE liftSummary SET bestKg=?, bestReps=? WHERE name=?",
+            [.real(update.bestKg), .int(update.bestReps), .text(update.name)])
+        }
+        nameIndex = end
+      }
+    }
+    if sqlite3_get_autocommit(connection) != 0 {
+      try transaction(runDelete)
+    } else {
+      try runDelete()
+    }
   }
 
   func latest() throws -> SessionRow? {
@@ -609,15 +699,62 @@ final class Database {
 
   func sessionBounds(ids: [UUID]) throws -> [UUID: (started: Date, ended: Date)] {
     guard !ids.isEmpty else { return [:] }
+    var byString = [String: UUID](minimumCapacity: ids.count)
+    for id in ids {
+      byString[id.uuidString] = id
+    }
+    let keys = Array(byString.keys)
     return try withReadSnapshot {
       var bounds = [UUID: (started: Date, ended: Date)]()
-      for id in Set(ids) {
+      bounds.reserveCapacity(keys.count)
+      var fallback = [String]()
+      let chunkSize = 500
+      var index = 0
+      while index < keys.count {
         try checkCancellation()
-        try query("SELECT payload FROM session WHERE id=?", [.text(id.uuidString)]) { row in
-          let workout = try decodePayload(Workout.self, row)
-          if let end = workout.ended {
-            bounds[id] = (started: workout.started, ended: end)
+        let end = min(index + chunkSize, keys.count)
+        let chunk = Array(keys[index..<end])
+        let marks = Self.placeholders(chunk.count)
+        try query(
+          "SELECT id, json_extract(payload, '$.started'), json_extract(payload, '$.ended') FROM session WHERE id IN (\(marks))",
+          chunk.map(BindValue.text), cache: false
+        ) { row in
+          let idString = text(row, 0)
+          guard let id = byString[idString] else { return }
+          let startedType = sqlite3_column_type(row, 1)
+          let endedType = sqlite3_column_type(row, 2)
+          if endedType == SQLITE_NULL { return }
+          let startedNumeric = startedType == SQLITE_FLOAT || startedType == SQLITE_INTEGER
+          let endedNumeric = endedType == SQLITE_FLOAT || endedType == SQLITE_INTEGER
+          if startedNumeric && endedNumeric {
+            bounds[id] = (
+              started: Date(timeIntervalSinceReferenceDate: sqlite3_column_double(row, 1)),
+              ended: Date(timeIntervalSinceReferenceDate: sqlite3_column_double(row, 2))
+            )
+          } else {
+            fallback.append(idString)
           }
+        }
+        index = end
+      }
+      if !fallback.isEmpty {
+        var fallbackIndex = 0
+        while fallbackIndex < fallback.count {
+          try checkCancellation()
+          let end = min(fallbackIndex + chunkSize, fallback.count)
+          let chunk = Array(fallback[fallbackIndex..<end])
+          let marks = Self.placeholders(chunk.count)
+          try query(
+            "SELECT id, payload FROM session WHERE id IN (\(marks))",
+            chunk.map(BindValue.text), cache: false
+          ) { row in
+            guard let id = byString[text(row, 0)] else { return }
+            let workout = try decodePayload(Workout.self, row, 1)
+            if let end = workout.ended {
+              bounds[id] = (started: workout.started, ended: end)
+            }
+          }
+          fallbackIndex = end
         }
       }
       return bounds
@@ -649,7 +786,7 @@ final class Database {
 
   func previous(routine: String, lifts: Set<String>) throws -> (Workout?, [String: PreviousSets]) {
     try withReadSnapshot {
-      let last = try workout(routine: routine)
+      let last = routine.isEmpty ? nil : try workout(routine: routine)
       var grouped = [String: [String]]()
       for lift in lifts {
         try checkCancellation()
@@ -673,34 +810,24 @@ final class Database {
 
   func totals() throws -> [String: Int] {
     var counts = [String: Int]()
-    try query("SELECT name,sets FROM totals") {
+    try query("SELECT name,sets FROM liftSummary") {
       counts[text($0)] = Int(sqlite3_column_int64($0, 1))
     }
     return counts
   }
 
-  private func seriesPoints(
-    name: String, since: Date, reps: Bool, buckets: Int
-  ) throws -> [LiftPoint] {
-    let args: [BindValue] = [.text(name), .real(since.timeIntervalSince1970)]
-    let filter = "FROM lift WHERE name=? AND ended>=?"
-    var start = 0.0
-    var end = 0.0
-    try query("SELECT ended \(filter) ORDER BY ended LIMIT 1", args) {
-      start = sqlite3_column_double($0, 0)
-    }
-    try query("SELECT ended \(filter) ORDER BY ended DESC LIMIT 1", args) {
-      end = sqlite3_column_double($0, 0)
-    }
+  private struct SeriesBucketer {
     var result = [LiftPoint]()
-    var minimum: LiftPoint?
-    var maximum: LiftPoint?
-    var last: LiftPoint?
-    var bucket = -1
-    func append(_ point: LiftPoint) {
+    private var minimum: LiftPoint?
+    private var maximum: LiftPoint?
+    private var last: LiftPoint?
+    private var bucket = -1
+
+    mutating func append(_ point: LiftPoint) {
       if result.last?.date != point.date { result.append(point) }
     }
-    func flush() {
+
+    mutating func flush() {
       if let minimum, let maximum {
         if minimum.date < maximum.date {
           append(minimum)
@@ -711,13 +838,9 @@ final class Database {
         }
       }
     }
-    let field = reps ? "reps" : "weight"
-    try query("SELECT ended,MAX(\(field)) \(filter) GROUP BY ended ORDER BY ended", args) { r in
-      try checkCancellation()
-      let time = sqlite3_column_double(r, 0)
-      let index = Int((time - start) / max(end - start, 1) * Double(buckets - 1))
-      let point = LiftPoint(
-        date: Date(timeIntervalSince1970: time), value: sqlite3_column_double(r, 1))
+
+    mutating func add(date: Date, value: Double, bucket index: Int) {
+      let point = LiftPoint(date: date, value: value)
       if bucket != index {
         flush()
         if bucket == -1 { append(point) }
@@ -729,9 +852,47 @@ final class Database {
       if point.value > maximum?.value ?? -.infinity { maximum = point }
       last = point
     }
-    flush()
-    if let last { append(last) }
-    return result
+
+    mutating func finish() -> [LiftPoint] {
+      flush()
+      if let last { append(last) }
+      return result
+    }
+  }
+
+  private func seriesRange(args: [BindValue], filter: String) throws -> (start: Double, end: Double)? {
+    var start: Double?
+    try query("SELECT ended \(filter) ORDER BY ended LIMIT 1", args) {
+      start = sqlite3_column_double($0, 0)
+    }
+    guard let start else { return nil }
+    var end = start
+    try query("SELECT ended \(filter) ORDER BY ended DESC LIMIT 1", args) {
+      end = sqlite3_column_double($0, 0)
+    }
+    return (start, end)
+  }
+
+  private func seriesPoints(
+    name: String, since: Date, reps: Bool, buckets: Int
+  ) throws -> [LiftPoint] {
+    let args: [BindValue] = [.text(name), .real(since.timeIntervalSince1970)]
+    let filter = "FROM lift WHERE name=? AND ended>=?"
+    guard let (start, end) = try seriesRange(args: args, filter: filter) else { return [] }
+    let span = max(end - start, 1)
+    let scale = Double(buckets - 1)
+    var bucketer = SeriesBucketer()
+    let field = reps ? "reps" : "weight"
+    try query("SELECT ended,MAX(\(field)) \(filter) GROUP BY ended ORDER BY ended", args) { r in
+      try checkCancellation()
+      let time = sqlite3_column_double(r, 0)
+      let index = Int((time - start) / span * scale)
+      bucketer.add(
+        date: Date(timeIntervalSince1970: time),
+        value: sqlite3_column_double(r, 1),
+        bucket: index)
+    }
+    return bucketer.finish()
   }
 
   func series(name: String, since: Date, reps: Bool, buckets: Int = 130) throws -> [LiftPoint] {
@@ -751,12 +912,36 @@ final class Database {
           let points = try seriesPoints(name: name, since: since, reps: preferReps, buckets: buckets)
           return (points, preferReps)
         }
-        let weightPoints = try seriesPoints(name: name, since: since, reps: false, buckets: buckets)
-        if !weightPoints.isEmpty && weightPoints.allSatisfy({ $0.value == 0 }) {
-          let repPoints = try seriesPoints(name: name, since: since, reps: true, buckets: buckets)
-          return (repPoints, true)
+        let args: [BindValue] = [.text(name), .real(since.timeIntervalSince1970)]
+        let filter = "FROM lift WHERE name=? AND ended>=?"
+        guard let (start, end) = try seriesRange(args: args, filter: filter) else {
+          return ([], false)
         }
-        return (weightPoints, false)
+        let span = max(end - start, 1)
+        let scale = Double(buckets - 1)
+        var weights = SeriesBucketer()
+        var reps = SeriesBucketer()
+        var hasWeight = false
+        try query(
+          "SELECT ended,MAX(weight),MAX(reps) \(filter) GROUP BY ended ORDER BY ended", args
+        ) { row in
+          try checkCancellation()
+          let time = sqlite3_column_double(row, 0)
+          let index = Int((time - start) / span * scale)
+          let date = Date(timeIntervalSince1970: time)
+          let weight = sqlite3_column_double(row, 1)
+          if weight > 0 { hasWeight = true }
+          weights.add(date: date, value: weight, bucket: index)
+          reps.add(date: date, value: sqlite3_column_double(row, 2), bucket: index)
+        }
+        if hasWeight {
+          return (weights.finish(), false)
+        }
+        let weightPoints = weights.finish()
+        if weightPoints.isEmpty {
+          return ([], false)
+        }
+        return (reps.finish(), true)
       }
     }
   }
