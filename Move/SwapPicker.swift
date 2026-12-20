@@ -223,11 +223,17 @@ struct SwapPicker: View {
     let historyKey: String
   }
 
+  private struct VersionedCandidateIndex {
+    let key: SourceKey
+    let index: Substitutions.CandidateIndex
+  }
+
   @Environment(Store.self) private var store
   @Environment(\.dismiss) private var dismiss
   @State private var query = ""
   @State private var suggested: String?
-  @State private var candidateIndex: Substitutions.CandidateIndex?
+  @State private var candidateState: VersionedCandidateIndex?
+  @State private var emptySource: SourceKey?
   @State private var emptyCandidates = [String]()
   @State private var emptyReady = false
   @State private var displayedQuery = ""
@@ -235,6 +241,18 @@ struct SwapPicker: View {
   @State private var filteredAlternatives = [String]()
   let original: Exercise
   let select: (String) -> Void
+
+  private static func runDetached<T>(
+    priority: TaskPriority = .userInitiated,
+    _ operation: @escaping @Sendable () -> T
+  ) async -> T {
+    let work = Task.detached(priority: priority, operation: operation)
+    return await withTaskCancellationHandler {
+      await work.value
+    } onCancel: {
+      work.cancel()
+    }
+  }
 
   private static func filterAlternatives(
     _ names: [String], displayedQuery: String, suggested: String?
@@ -294,16 +312,18 @@ struct SwapPicker: View {
       .onChange(of: original.historyKey) {
         suggested = nil
         emptyReady = false
+        emptySource = nil
         emptyCandidates = []
-        candidateIndex = nil
+        candidateState = nil
         updateDisplayed([], forQuery: "")
       }
       .task(id: sourceKey) {
+        let currentSource = sourceKey
         let snapshotKnown = store.totals
         let originalName = original.name
         let originalHistoryKey = original.historyKey
         let timed = original.timed
-        let firstPass = await Task.detached(priority: .userInitiated) {
+        let firstPass = await Self.runDetached {
           () -> ([String], Substitutions.CandidateIndex?)? in
           guard !Task.isCancelled else { return nil }
           if let quick = Substitutions.quickEmptyCandidates(
@@ -322,9 +342,10 @@ struct SwapPicker: View {
           )
           guard !Task.isCancelled else { return nil }
           return (index.emptyCandidates, index)
-        }.value
+        }
         guard !Task.isCancelled, let (empty, readyIndex) = firstPass else { return }
         emptyCandidates = empty
+        emptySource = currentSource
         emptyReady = true
         if query.isEmpty {
           updateDisplayed(empty, forQuery: "")
@@ -333,8 +354,7 @@ struct SwapPicker: View {
         if let readyIndex {
           resolvedIndex = readyIndex
         } else {
-          let built = await Task.detached(priority: .userInitiated) {
-            () -> Substitutions.CandidateIndex? in
+          let built = await Self.runDetached { () -> Substitutions.CandidateIndex? in
             guard !Task.isCancelled else { return nil }
             let index = Substitutions.CandidateIndex(
               originalName: originalName,
@@ -344,39 +364,50 @@ struct SwapPicker: View {
               precomputedEmpty: empty
             )
             return Task.isCancelled ? nil : index
-          }.value
+          }
           guard !Task.isCancelled, let built else { return }
           resolvedIndex = built
         }
-        candidateIndex = resolvedIndex
-        if !query.isEmpty {
-          let currentQuery = query
-          let results = await Task.detached(priority: .userInitiated) { () -> [String]? in
-            guard !Task.isCancelled else { return nil }
-            let matches = resolvedIndex.candidates(forQuery: currentQuery)
-            return Task.isCancelled ? nil : matches
-          }.value
-          guard !Task.isCancelled, let results, query == currentQuery else { return }
-          updateDisplayed(results, forQuery: currentQuery)
+        candidateState = VersionedCandidateIndex(key: currentSource, index: resolvedIndex)
+        let currentQuery = query
+        if currentQuery.isEmpty {
+          if !displayedQuery.isEmpty {
+            updateDisplayed(empty, forQuery: "")
+          }
+          return
         }
+        let results = await Self.runDetached { () -> [String]? in
+          guard !Task.isCancelled else { return nil }
+          let matches = resolvedIndex.candidates(forQuery: currentQuery)
+          return Task.isCancelled ? nil : matches
+        }
+        guard !Task.isCancelled, candidateState?.key == currentSource,
+          let results, query == currentQuery
+        else { return }
+        updateDisplayed(results, forQuery: currentQuery)
       }
       .task(id: SearchKey(source: sourceKey, query: query)) {
-        if query.isEmpty {
-          if emptyReady {
+        let searchSource = sourceKey
+        let currentQuery = query
+        if currentQuery.isEmpty {
+          if emptyReady && emptySource == searchSource {
             updateDisplayed(emptyCandidates, forQuery: "")
           }
           return
         }
-        guard let index = candidateIndex else { return }
-        let currentQuery = query
+        guard let versioned = candidateState, versioned.key == searchSource else { return }
         try? await Task.sleep(for: .milliseconds(120))
-        guard !Task.isCancelled else { return }
-        let results = await Task.detached(priority: .userInitiated) { () -> [String]? in
+        guard !Task.isCancelled, let current = candidateState, current.key == searchSource else {
+          return
+        }
+        let results = await Self.runDetached { () -> [String]? in
           guard !Task.isCancelled else { return nil }
-          let matches = index.candidates(forQuery: currentQuery)
+          let matches = current.index.candidates(forQuery: currentQuery)
           return Task.isCancelled ? nil : matches
-        }.value
-        guard !Task.isCancelled, let results, query == currentQuery else { return }
+        }
+        guard !Task.isCancelled, candidateState?.key == searchSource,
+          let results, query == currentQuery
+        else { return }
         updateDisplayed(results, forQuery: currentQuery)
       }
       .task(

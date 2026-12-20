@@ -578,6 +578,7 @@ private struct StaticStrengthPlot: View, Equatable {
       StrengthScrubOverlay(
         proxy: proxy,
         points: points,
+        metricUnit: metricUnit,
         metricScale: metricScale,
         selection: $selection
       )
@@ -586,13 +587,20 @@ private struct StaticStrengthPlot: View, Equatable {
 }
 
 private struct StrengthScrubOverlay: View {
+  private enum DragAxis {
+    case undecided
+    case horizontal
+    case vertical
+  }
+
   private static let ruleStyle = StrokeStyle(lineWidth: 1, dash: [4, 4])
 
   let proxy: ChartProxy
   let points: [LiftPoint]
+  let metricUnit: String
   let metricScale: Double
   @Binding var selection: Date?
-  @State private var isScrubbing = false
+  @GestureState private var dragAxis: DragAxis = .undecided
 
   private func select(at location: CGPoint, in plotFrame: CGRect) {
     guard plotFrame.width > 0 else { return }
@@ -600,6 +608,13 @@ private struct StrengthScrubOverlay: View {
     if let date = proxy.value(atX: xPosition, as: Date.self) {
       selection = date
     }
+  }
+
+  private func accessibilitySummary(for point: LiftPoint?) -> String {
+    guard let point else { return "" }
+    let value = (point.value * metricScale).formatted(.number.precision(.fractionLength(0...2)))
+    let date = point.date.formatted(.dateTime.month().day().year())
+    return "\(value) \(metricUnit), \(date)"
   }
 
   var body: some View {
@@ -629,6 +644,23 @@ private struct StrengthScrubOverlay: View {
               .accessibilityHidden(true)
           }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Chart selection")
+        .accessibilityValue(accessibilitySummary(for: current))
+        .accessibilityAdjustableAction { direction in
+          guard !points.isEmpty else { return }
+          let index =
+            current.flatMap { point in points.firstIndex(where: { $0.date == point.date }) }
+            ?? points.count - 1
+          switch direction {
+          case .increment:
+            selection = points[min(points.count - 1, index + 1)].date
+          case .decrement:
+            selection = points[max(0, index - 1)].date
+          @unknown default:
+            break
+          }
+        }
         .gesture(
           SpatialTapGesture().onEnded { value in
             select(at: value.location, in: plotFrame)
@@ -636,18 +668,27 @@ private struct StrengthScrubOverlay: View {
         )
         .simultaneousGesture(
           DragGesture(minimumDistance: 6)
-            .onChanged { value in
-              if !isScrubbing {
-                guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                isScrubbing = true
+            .updating($dragAxis) { value, state, _ in
+              if state == .undecided {
+                state = abs(value.translation.width) > abs(value.translation.height)
+                  ? .horizontal : .vertical
               }
+            }
+            .onChanged { value in
+              let axis: DragAxis =
+                dragAxis == .undecided
+                ? (abs(value.translation.width) > abs(value.translation.height)
+                  ? .horizontal : .vertical)
+                : dragAxis
+              guard axis == .horizontal else { return }
               select(at: value.location, in: plotFrame)
             }
-            .onEnded { _ in
-              isScrubbing = false
-              selection = nil
-            }
         )
+        .onChange(of: dragAxis) { oldValue, newValue in
+          if oldValue == .horizontal && newValue == .undecided {
+            selection = nil
+          }
+        }
       }
     }
   }
