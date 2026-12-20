@@ -178,8 +178,113 @@ def test_keepalive_retry_deadline():
         thread.join(timeout=1.0)
 
 
+def test_concurrent_pool_and_stale_eviction():
+    key = os.urandom(32)
+    cipher = AESGCM(key)
+    lock = threading.Lock()
+    state = {"accepts": 0, "closed": 0}
+    stop_event = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(32)
+    srv.settimeout(0.1)
+    port = srv.getsockname()[1]
+
+    def handle(conn):
+        try:
+            with conn:
+                conn.settimeout(3.0)
+                challenge = os.urandom(32)
+                conn.sendall(b"\x00" + challenge)
+                seq = 0
+                while True:
+                    hdr = live.receive(conn, 4)
+                    size = int.from_bytes(hdr, "big")
+                    body = live.receive(conn, size)
+                    ct = body[12:]
+                    aad = b"Move1 request" + challenge + seq.to_bytes(8, "big")
+                    req = json.loads(cipher.decrypt(body[:12], ct, aad))
+                    time.sleep(0.05)
+                    raw = json.dumps({"ok": req.get("method")}).encode()
+                    rnonce = os.urandom(12)
+                    raad = b"Move1 response" + challenge + seq.to_bytes(8, "big") + ct[-16:]
+                    rbody = rnonce + cipher.encrypt(rnonce, raw, raad)
+                    conn.sendall(len(rbody).to_bytes(4, "big") + rbody)
+                    seq += 1
+        except OSError:
+            pass
+        finally:
+            with lock:
+                state["closed"] += 1
+
+    def loop():
+        while not stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with lock:
+                state["accepts"] += 1
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+    thread = threading.Thread(target=loop, daemon=True)
+    thread.start()
+    code = f"127.0.0.1:{port}:{base64.b64encode(key).decode()}"
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            config1 = Path(tmp) / "session1"
+            config2 = Path(tmp) / "session2"
+            config1.write_text(code)
+            config2.write_text(code)
+            live.close_pool()
+
+            def run_burst():
+                barrier = threading.Barrier(live.MAX_CONCURRENCY)
+                errors = []
+
+                def worker():
+                    try:
+                        barrier.wait()
+                        assert live.call("training_totals") == {"ok": "training_totals"}
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                workers = [threading.Thread(target=worker) for _ in range(live.MAX_CONCURRENCY)]
+                for worker_thread in workers:
+                    worker_thread.start()
+                for worker_thread in workers:
+                    worker_thread.join()
+                assert not errors, errors
+
+            with patch.object(live, "PAIRING", config1):
+                run_burst()
+                accepts_after_first = state["accepts"]
+                assert 1 <= accepts_after_first <= live.MAX_CONCURRENCY
+                assert len(live._pool) == accepts_after_first
+                run_burst()
+                assert state["accepts"] == accepts_after_first
+
+            with patch.object(live, "PAIRING", config2):
+                assert live.call("training_totals") == {"ok": "training_totals"}
+                deadline = time.monotonic() + 1.0
+                while state["closed"] < accepts_after_first and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert state["closed"] == accepts_after_first
+                assert state["accepts"] == accepts_after_first + 1
+                assert len(live._pool) == 1
+            live.close_pool()
+    finally:
+        stop_event.set()
+        srv.close()
+        thread.join(timeout=1.0)
+
+
 async def test(home):
     test_keepalive_retry_deadline()
+    test_concurrent_pool_and_stale_eviction()
     binary = home / "fixture"
     sources = ["Database", "Store", "Catalog", "ExerciseIndex", "CompanionAPI", "CompanionSession"]
     subprocess.run(["swiftc", *(ROOT / f"Move/{name}.swift" for name in sources),

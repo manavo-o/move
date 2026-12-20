@@ -281,9 +281,10 @@ import Observation
         }
         do {
           let box = try AES.GCM.SealedBox(combined: data)
-          let request = try AES.GCM.open(
+          let requestData = try AES.GCM.open(
             box, using: self.key, authenticating: Self.requestAAD(challenge: state.challenge, seq: currentSeq))
-          let isWrite = CompanionAPI.isWriteRequest(request)
+          let request = CompanionAPI.decode(requestData)
+          let isWrite = request?.isWrite ?? false
           self.onRequest()
           state.activeIsWrite = isWrite
           state.activeTask = Task.detached(priority: .userInitiated) { [weak self, weak state] in
