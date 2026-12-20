@@ -201,7 +201,6 @@ struct WorkoutEditor: View {
             editing = false
             removing = exercise
           }
-          .equatable()
         }.onMove { workout.exercises.move(fromOffsets: $0, toOffset: $1) }
         if workout.exercises.isEmpty {
           VStack(spacing: 12) {
@@ -474,15 +473,10 @@ struct WorkoutEditor: View {
   }
 }
 
-struct ExerciseSection: View, Equatable {
+struct ExerciseSection: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let snapshot: Exercise
   let index: Int
-
-  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.index == rhs.index && lhs.live == rhs.live && lhs.snapshot == rhs.snapshot
-      && lhs.previous == rhs.previous
-  }
 
   @Environment(Store.self) private var store
   @Environment(\.dynamicTypeSize) private var typeSize

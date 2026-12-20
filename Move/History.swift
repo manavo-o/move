@@ -366,7 +366,7 @@ func nearestLiftPoint(in points: [LiftPoint], to date: Date) -> LiftPoint? {
   return date.timeIntervalSince(before.date) <= after.date.timeIntervalSince(date) ? before : after
 }
 
-private struct StrengthSection: View, Equatable {
+private struct StrengthSection: View {
   let revision: Int
   let names: [String]
   let selectedName: String
@@ -374,11 +374,6 @@ private struct StrengthSection: View, Equatable {
   let scale: Double
   @Binding var selected: String
   @Binding var days: Int
-
-  static func == (lhs: Self, rhs: Self) -> Bool {
-    lhs.revision == rhs.revision && lhs.selectedName == rhs.selectedName
-      && lhs.unit == rhs.unit && lhs.scale == rhs.scale && lhs.days == rhs.days
-  }
 
   var body: some View {
     Section {
@@ -451,7 +446,7 @@ struct Progress: View {
             scale: store.scale,
             selected: $selected,
             days: $days
-          ).equatable()
+          )
           Section {
             MuscleMap(groupCounts: summary.counts, maxCount: summary.maxCount, group: $group)
               .equatable()
