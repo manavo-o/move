@@ -3,7 +3,7 @@ import SwiftUI
 struct ExercisePicker: View {
   private struct SourceKey: Equatable {
     let revision: Int
-    let routineNames: [[String]]
+    let routineFingerprint: Int
   }
 
   private struct SearchKey: Equatable {
@@ -20,12 +20,35 @@ struct ExercisePicker: View {
   @State private var showCreate = false
   let select: (String) -> Void
 
-  private func buildKnown() -> [String: Int] {
-    var names = store.totals
-    for routine in store.routines {
-      for exercise in routine.exercises where names[exercise.name] == nil {
-        names[exercise.name] = 0
+  private static func routineFingerprint(_ routines: [Workout]) -> Int {
+    var hasher = Hasher()
+    hasher.combine(routines.count)
+    for routine in routines {
+      hasher.combine(routine.id)
+      hasher.combine(routine.exercises.count)
+      for exercise in routine.exercises {
+        hasher.combine(exercise.name)
       }
+    }
+    return hasher.finalize()
+  }
+
+  private func snapshotKnownSource() -> (totals: [String: Int], routineNames: [String]) {
+    var routineNames = [String]()
+    for routine in store.routines {
+      for exercise in routine.exercises {
+        routineNames.append(exercise.name)
+      }
+    }
+    return (store.totals, routineNames)
+  }
+
+  nonisolated private static func buildKnown(totals: [String: Int], routineNames: [String])
+    -> [String: Int]
+  {
+    var names = totals
+    for name in routineNames where names[name] == nil {
+      names[name] = 0
     }
     return names
   }
@@ -35,28 +58,37 @@ struct ExercisePicker: View {
     dismiss()
   }
 
-  private func refreshSearch(text: String, using index: ExerciseSearch.Prepared) {
+  private func refreshSearch(text: String, using index: ExerciseSearch.Prepared) async {
     if text.isEmpty {
       displayedText = ""
       suggestions = []
       showCreate = false
       return
     }
-    let key = ExerciseSearch.normalize(text)
+    let result = await Task.detached(priority: .userInitiated) {
+      () -> ([String], Bool)? in
+      guard !Task.isCancelled else { return nil }
+      let key = ExerciseSearch.normalize(text)
+      let items = index.suggestions(normalizedKey: key)
+      guard !Task.isCancelled else { return nil }
+      let canCreate =
+        ExerciseSearch.canonical(normalizedKey: key) == nil
+        && !index.hasCustom(normalizedKey: key)
+      return (items, canCreate)
+    }.value
+    guard !Task.isCancelled, let (items, canCreate) = result else { return }
     displayedText = text
-    suggestions = index.suggestions(normalizedKey: key)
-    showCreate = ExerciseSearch.canonical(normalizedKey: key) == nil
-      && !index.hasCustom(normalizedKey: key)
+    suggestions = items
+    showCreate = canCreate
   }
 
   var body: some View {
     let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
     let sourceKey = SourceKey(
       revision: store.revision,
-      routineNames: store.routines.map { $0.exercises.map(\.name) }
+      routineFingerprint: Self.routineFingerprint(store.routines)
     )
-    let sections = prepared?.emptySections
-      ?? ExerciseSearch.catalogSections.map { (group: $0.group, items: $0.names) }
+    let sections = prepared?.emptySections ?? ExerciseSearch.catalogEmptySections
     let frequent = prepared?.frequent ?? []
     NavigationStack {
       List {
@@ -91,28 +123,47 @@ struct ExercisePicker: View {
         guard !text.isEmpty else { return }
         if displayedText == text {
           choose(suggestions.first ?? text)
-        } else {
-          let index = prepared ?? ExerciseSearch.Prepared(known: buildKnown())
-          let key = ExerciseSearch.normalize(text)
-          choose(index.suggestions(normalizedKey: key).first ?? text)
+          return
+        }
+        let existing = prepared
+        let snapshot: (totals: [String: Int], routineNames: [String]) =
+          existing == nil ? snapshotKnownSource() : (totals: [:], routineNames: [])
+        Task {
+          let match = await Task.detached(priority: .userInitiated) { () -> String? in
+            if let existing {
+              return existing.suggestions(normalizedKey: ExerciseSearch.normalize(text)).first
+            }
+            let known = Self.buildKnown(totals: snapshot.totals, routineNames: snapshot.routineNames)
+            return ExerciseSearch.suggestions(text, known: known).first
+          }.value
+          choose(match ?? text)
         }
       }
       .task(id: sourceKey) {
-        let next = ExerciseSearch.Prepared(known: buildKnown())
+        let snapshot = snapshotKnownSource()
+        let next = await Task.detached(priority: .userInitiated) {
+          () -> ExerciseSearch.Prepared? in
+          guard !Task.isCancelled else { return nil }
+          let known = Self.buildKnown(totals: snapshot.totals, routineNames: snapshot.routineNames)
+          guard !Task.isCancelled else { return nil }
+          let built = ExerciseSearch.Prepared(known: known)
+          return Task.isCancelled ? nil : built
+        }.value
+        guard !Task.isCancelled, let next else { return }
         prepared = next
         if text.isEmpty || displayedText == text {
-          refreshSearch(text: text, using: next)
+          await refreshSearch(text: text, using: next)
         }
       }
       .task(id: SearchKey(source: sourceKey, query: text)) {
         guard let index = prepared else { return }
         if text.isEmpty {
-          refreshSearch(text: "", using: index)
+          await refreshSearch(text: "", using: index)
           return
         }
         try? await Task.sleep(for: .milliseconds(120))
         guard !Task.isCancelled else { return }
-        refreshSearch(text: text, using: index)
+        await refreshSearch(text: text, using: index)
       }
       .navigationTitle("Exercises")
       .toolbar { Button("Cancel") { dismiss() } }

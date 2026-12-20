@@ -39,22 +39,51 @@ enum Substitutions {
     let timed: Bool
     let emptyCandidates: [String]
 
-    init(original: Exercise, known: [String: Int]) {
-      let prepared = ExerciseSearch.Prepared(known: known)
-      let rawKey = ExerciseSearch.normalize(original.historyKey)
-      let canonicalKey = ExerciseSearch.canonical(normalizedKey: rawKey) ?? original.historyKey
-      self.prepared = prepared
-      self.originalName = original.name
-      self.originalHistoryKey = original.historyKey
+    init(
+      originalName: String,
+      originalHistoryKey: String,
+      timed: Bool,
+      known: [String: Int],
+      precomputedEmpty: [String]? = nil
+    ) {
+      let rawKey = ExerciseSearch.normalize(originalHistoryKey)
+      let canonicalKey = ExerciseSearch.canonical(normalizedKey: rawKey) ?? originalHistoryKey
+      self.originalName = originalName
+      self.originalHistoryKey = originalHistoryKey
       self.canonicalKey = canonicalKey
-      self.timed = original.timed
-      self.emptyCandidates = Substitutions.rankEmpty(
-        base: prepared.emptySorted,
-        canonicalKey: canonicalKey,
+      self.timed = timed
+      let normalizedCanonical =
+        canonicalKey == originalHistoryKey ? rawKey : ExerciseSearch.normalize(canonicalKey)
+      if let precomputedEmpty {
+        prepared = ExerciseSearch.Prepared(known: known, includeEmptyListings: false)
+        emptyCandidates = precomputedEmpty
+      } else if let group = Catalog.exercises[canonicalKey] {
+        prepared = ExerciseSearch.Prepared(known: known, includeEmptyListings: false)
+        emptyCandidates = Substitutions.rankSingleGroup(
+          group: group,
+          canonicalKey: canonicalKey,
+          originalName: originalName,
+          originalHistoryKey: originalHistoryKey,
+          timed: timed,
+          normalizedKey: normalizedCanonical,
+          known: known
+        )
+      } else {
+        let built = ExerciseSearch.Prepared(known: known, includeEmptyListings: true)
+        prepared = built
+        emptyCandidates = built.emptySorted.filter {
+          $0 != canonicalKey && $0 != originalName && $0 != originalHistoryKey
+            && $0.localizedCaseInsensitiveContains("plank") == timed
+        }
+      }
+    }
+
+    init(original: Exercise, known: [String: Int]) {
+      self.init(
         originalName: original.name,
         originalHistoryKey: original.historyKey,
         timed: original.timed,
-        normalizedKey: canonicalKey == original.historyKey ? rawKey : ExerciseSearch.normalize(canonicalKey)
+        known: known
       )
     }
 
@@ -68,66 +97,91 @@ enum Substitutions {
     }
   }
 
-  private static func rankEmpty(
-    base: [String],
+  private static func rankSingleGroup(
+    group: String,
     canonicalKey: String,
     originalName: String,
     originalHistoryKey: String,
     timed: Bool,
-    normalizedKey: String
+    normalizedKey: String,
+    known: [String: Int]
   ) -> [String] {
-    let matches = base.filter {
-      $0 != canonicalKey && $0 != originalName && $0 != originalHistoryKey
-        && $0.localizedCaseInsensitiveContains("plank") == timed
-    }
-    guard let group = Catalog.exercises[canonicalKey] else { return matches }
-    let words = ExerciseSearch.words(ofCatalogName: canonicalKey)
+    let words =
+      ExerciseSearch.words(ofCatalogName: canonicalKey)
       ?? Set(normalizedKey.split(separator: " "))
-    return matches.compactMap { name -> (String, Int)? in
-      guard Catalog.exercises[name] == group else { return nil }
-      let otherWords = ExerciseSearch.words(ofCatalogName: name)
+    let groupNames = ExerciseSearch.catalogSectionNames(for: group)
+    var scored = [(name: String, overlap: Int, count: Int)]()
+    scored.reserveCapacity(groupNames.count)
+    for name in groupNames {
+      guard name != canonicalKey && name != originalName && name != originalHistoryKey
+        && name.localizedCaseInsensitiveContains("plank") == timed
+      else { continue }
+      let otherWords =
+        ExerciseSearch.words(ofCatalogName: name)
         ?? Set(ExerciseSearch.normalize(name).split(separator: " "))
-      return (name, words.intersection(otherWords).count)
-    }.sorted { $0.1 > $1.1 }.map(\.0)
+      scored.append((name, words.intersection(otherWords).count, known[name, default: 0]))
+    }
+    scored.sort {
+      if $0.overlap != $1.overlap { return $0.overlap > $1.overlap }
+      if $0.count != $1.count { return $0.count > $1.count }
+      return $0.name < $1.name
+    }
+    return scored.map(\.name)
   }
 
-  static func fallbackCandidates(for original: Exercise) -> [String] {
-    let rawKey = ExerciseSearch.normalize(original.historyKey)
-    let key = ExerciseSearch.canonical(normalizedKey: rawKey) ?? original.historyKey
-    guard let group = Catalog.exercises[key],
-      let section = ExerciseSearch.catalogSections.first(where: { $0.group == group })
-    else { return [] }
-    return rankEmpty(
-      base: section.names,
-      canonicalKey: key,
-      originalName: original.name,
-      originalHistoryKey: original.historyKey,
-      timed: original.timed,
-      normalizedKey: key == original.historyKey ? rawKey : ExerciseSearch.normalize(key)
+  static func quickEmptyCandidates(
+    originalName: String,
+    originalHistoryKey: String,
+    timed: Bool,
+    known: [String: Int]
+  ) -> [String]? {
+    let rawKey = ExerciseSearch.normalize(originalHistoryKey)
+    let canonicalKey = ExerciseSearch.canonical(normalizedKey: rawKey) ?? originalHistoryKey
+    guard let group = Catalog.exercises[canonicalKey] else { return nil }
+    let normalizedCanonical =
+      canonicalKey == originalHistoryKey ? rawKey : ExerciseSearch.normalize(canonicalKey)
+    return rankSingleGroup(
+      group: group,
+      canonicalKey: canonicalKey,
+      originalName: originalName,
+      originalHistoryKey: originalHistoryKey,
+      timed: timed,
+      normalizedKey: normalizedCanonical,
+      known: known
     )
   }
 
+  static func fallbackCandidates(for original: Exercise) -> [String] {
+    quickEmptyCandidates(
+      originalName: original.name,
+      originalHistoryKey: original.historyKey,
+      timed: original.timed,
+      known: [:]
+    ) ?? []
+  }
+
   static func candidates(for original: Exercise, known: [String: Int], query: String) -> [String] {
+    if query.isEmpty,
+      let quick = quickEmptyCandidates(
+        originalName: original.name,
+        originalHistoryKey: original.historyKey,
+        timed: original.timed,
+        known: known
+      )
+    {
+      return quick
+    }
     let rawKey = ExerciseSearch.normalize(original.historyKey)
     let key = ExerciseSearch.canonical(normalizedKey: rawKey) ?? original.historyKey
-    let matches = ExerciseSearch.suggestions(query, known: known).filter {
+    return ExerciseSearch.suggestions(query, known: known).filter {
       $0 != key && $0 != original.name && $0 != original.historyKey
         && $0.localizedCaseInsensitiveContains("plank") == original.timed
     }
-    guard query.isEmpty, let group = Catalog.exercises[key] else { return matches }
-    let words = ExerciseSearch.words(ofCatalogName: key)
-      ?? Set((key == original.historyKey ? rawKey : ExerciseSearch.normalize(key)).split(separator: " "))
-    return matches.compactMap { name -> (String, Int)? in
-      guard Catalog.exercises[name] == group else { return nil }
-      let otherWords = ExerciseSearch.words(ofCatalogName: name)
-        ?? Set(ExerciseSearch.normalize(name).split(separator: " "))
-      return (name, words.intersection(otherWords).count)
-    }.sorted { $0.1 > $1.1 }.map(\.0)
   }
 
-  static func suggestion(for original: Exercise, from names: [String]) async -> String? {
+  static func suggestion(forHistoryKey historyKey: String, from names: [String]) async -> String? {
     guard SystemLanguageModel.default.isAvailable, !names.isEmpty,
-      let key = ExerciseSearch.canonical(original.historyKey)
+      let key = ExerciseSearch.canonical(historyKey)
     else { return nil }
     let choice = DynamicGenerationSchema(name: "Movement", anyOf: names)
     let root = DynamicGenerationSchema(name: "Substitute", properties: [
@@ -143,6 +197,10 @@ enum Substitutions {
       let name = try result.content.value(String.self, forProperty: "name")
       return names.contains(name) ? name : nil
     } catch { return nil }
+  }
+
+  static func suggestion(for original: Exercise, from names: [String]) async -> String? {
+    await suggestion(forHistoryKey: original.historyKey, from: names)
   }
 }
 
@@ -170,10 +228,27 @@ struct SwapPicker: View {
   @State private var query = ""
   @State private var suggested: String?
   @State private var candidateIndex: Substitutions.CandidateIndex?
+  @State private var emptyCandidates = [String]()
+  @State private var emptyReady = false
   @State private var displayedQuery = ""
   @State private var displayedNames = [String]()
+  @State private var filteredAlternatives = [String]()
   let original: Exercise
   let select: (String) -> Void
+
+  private static func filterAlternatives(
+    _ names: [String], displayedQuery: String, suggested: String?
+  ) -> [String] {
+    guard displayedQuery.isEmpty, let suggested else { return names }
+    return names.filter { $0 != suggested }
+  }
+
+  private func updateDisplayed(_ names: [String], forQuery nextQuery: String) {
+    displayedQuery = nextQuery
+    displayedNames = names
+    filteredAlternatives = Self.filterAlternatives(
+      names, displayedQuery: nextQuery, suggested: suggested)
+  }
 
   var body: some View {
     let sourceKey = SourceKey(
@@ -182,9 +257,6 @@ struct SwapPicker: View {
       name: original.name,
       historyKey: original.historyKey
     )
-    let names = candidateIndex == nil && displayedQuery.isEmpty
-      ? Substitutions.fallbackCandidates(for: original)
-      : displayedNames
     NavigationStack {
       List {
         Section {
@@ -199,15 +271,17 @@ struct SwapPicker: View {
           Section("Apple Intelligence Suggestion") { choice(suggested) }
         }
         Section(displayedQuery.isEmpty ? "Alternatives" : "Search Results") {
-          ForEach(names.filter { !displayedQuery.isEmpty || $0 != suggested }, id: \.self) {
-            choice($0)
-          }
-          if names.isEmpty {
-            if displayedQuery.isEmpty {
-              ContentUnavailableView("No alternatives", systemImage: "arrow.triangle.2.circlepath",
-                description: Text("Search for another exercise to swap in."))
-            } else {
-              ContentUnavailableView.search(text: displayedQuery)
+          if !emptyReady && displayedQuery.isEmpty {
+            ProgressView()
+          } else {
+            ForEach(filteredAlternatives, id: \.self) { choice($0) }
+            if displayedNames.isEmpty {
+              if displayedQuery.isEmpty {
+                ContentUnavailableView("No alternatives", systemImage: "arrow.triangle.2.circlepath",
+                  description: Text("Search for another exercise to swap in."))
+              } else {
+                ContentUnavailableView.search(text: displayedQuery)
+              }
             }
           }
         }
@@ -217,40 +291,111 @@ struct SwapPicker: View {
         text: $query, prompt: original.timed ? "Search timed exercises" : "Search exercises"
       )
       .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+      .onChange(of: original.historyKey) {
+        suggested = nil
+        emptyReady = false
+        emptyCandidates = []
+        candidateIndex = nil
+        updateDisplayed([], forQuery: "")
+      }
       .task(id: sourceKey) {
-        let index = Substitutions.CandidateIndex(original: original, known: store.totals)
-        candidateIndex = index
+        let snapshotKnown = store.totals
+        let originalName = original.name
+        let originalHistoryKey = original.historyKey
+        let timed = original.timed
+        let firstPass = await Task.detached(priority: .userInitiated) {
+          () -> ([String], Substitutions.CandidateIndex?)? in
+          guard !Task.isCancelled else { return nil }
+          if let quick = Substitutions.quickEmptyCandidates(
+            originalName: originalName,
+            originalHistoryKey: originalHistoryKey,
+            timed: timed,
+            known: snapshotKnown
+          ) {
+            return (quick, nil)
+          }
+          let index = Substitutions.CandidateIndex(
+            originalName: originalName,
+            originalHistoryKey: originalHistoryKey,
+            timed: timed,
+            known: snapshotKnown
+          )
+          guard !Task.isCancelled else { return nil }
+          return (index.emptyCandidates, index)
+        }.value
+        guard !Task.isCancelled, let (empty, readyIndex) = firstPass else { return }
+        emptyCandidates = empty
+        emptyReady = true
         if query.isEmpty {
-          displayedQuery = ""
-          displayedNames = index.emptyCandidates
-        } else if displayedQuery == query {
-          displayedNames = index.candidates(forQuery: query)
+          updateDisplayed(empty, forQuery: "")
+        }
+        let resolvedIndex: Substitutions.CandidateIndex
+        if let readyIndex {
+          resolvedIndex = readyIndex
+        } else {
+          let built = await Task.detached(priority: .userInitiated) {
+            () -> Substitutions.CandidateIndex? in
+            guard !Task.isCancelled else { return nil }
+            let index = Substitutions.CandidateIndex(
+              originalName: originalName,
+              originalHistoryKey: originalHistoryKey,
+              timed: timed,
+              known: snapshotKnown,
+              precomputedEmpty: empty
+            )
+            return Task.isCancelled ? nil : index
+          }.value
+          guard !Task.isCancelled, let built else { return }
+          resolvedIndex = built
+        }
+        candidateIndex = resolvedIndex
+        if !query.isEmpty {
+          let currentQuery = query
+          let results = await Task.detached(priority: .userInitiated) { () -> [String]? in
+            guard !Task.isCancelled else { return nil }
+            let matches = resolvedIndex.candidates(forQuery: currentQuery)
+            return Task.isCancelled ? nil : matches
+          }.value
+          guard !Task.isCancelled, let results, query == currentQuery else { return }
+          updateDisplayed(results, forQuery: currentQuery)
         }
       }
       .task(id: SearchKey(source: sourceKey, query: query)) {
-        guard let index = candidateIndex else { return }
         if query.isEmpty {
-          displayedQuery = ""
-          displayedNames = index.emptyCandidates
+          if emptyReady {
+            updateDisplayed(emptyCandidates, forQuery: "")
+          }
           return
         }
+        guard let index = candidateIndex else { return }
+        let currentQuery = query
         try? await Task.sleep(for: .milliseconds(120))
         guard !Task.isCancelled else { return }
-        let results = index.candidates(forQuery: query)
-        displayedQuery = query
-        displayedNames = results
+        let results = await Task.detached(priority: .userInitiated) { () -> [String]? in
+          guard !Task.isCancelled else { return nil }
+          let matches = index.candidates(forQuery: currentQuery)
+          return Task.isCancelled ? nil : matches
+        }.value
+        guard !Task.isCancelled, let results, query == currentQuery else { return }
+        updateDisplayed(results, forQuery: currentQuery)
       }
       .task(
         id: SuggestionKey(
           isEmpty: query.isEmpty,
-          ready: candidateIndex != nil,
+          ready: emptyReady,
           historyKey: original.historyKey
         )
       ) {
-        guard query.isEmpty, suggested == nil, let index = candidateIndex else { return }
-        let result = await Substitutions.suggestion(
-          for: original, from: Array(index.emptyCandidates.prefix(24)))
-        if !Task.isCancelled { suggested = result }
+        guard query.isEmpty, suggested == nil, emptyReady else { return }
+        let candidates = Array(emptyCandidates.prefix(24))
+        let historyKey = original.historyKey
+        try? await Task.sleep(for: .milliseconds(250))
+        guard !Task.isCancelled, query.isEmpty, suggested == nil else { return }
+        let result = await Substitutions.suggestion(forHistoryKey: historyKey, from: candidates)
+        guard !Task.isCancelled, let result else { return }
+        suggested = result
+        filteredAlternatives = Self.filterAlternatives(
+          displayedNames, displayedQuery: displayedQuery, suggested: result)
       }
     }
   }
