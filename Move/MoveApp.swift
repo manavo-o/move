@@ -49,7 +49,9 @@ import SwiftUI
       } else {
         ProgressView().preferredColorScheme(followSystemAppearance ? nil : .dark).task {
           let opened = await opening.value
-          if opened.active == nil && TimerControl.shared.timer != nil {
+          if opened.active == nil, UserDefaults.standard.object(forKey: "restTimer") != nil,
+            TimerControl.shared.timer != nil
+          {
             TimerControl.shared.stop()
           }
           store = opened
@@ -232,6 +234,8 @@ private struct SummitBackdrop: Equatable {
   }
 
   let key: Key
+  let skyScale: CGFloat
+  let mountainScale: CGFloat
   let sky: CGImage
   let mountains: CGImage
   let sun: CGImage?
@@ -240,23 +244,29 @@ private struct SummitBackdrop: Equatable {
 
   @MainActor static func render(key: Key) -> Self? {
     let width = CGFloat(key.width)
-    guard width > 0 else { return nil }
+    guard width > 0, key.scale > 0 else { return nil }
     let height: CGFloat = key.compact ? 228 : 346
     let horizon = height * 0.61
     let mountainTop = (height * 0.35).rounded(.down)
     let mountainHeight = height - mountainTop
+    let skyScale = min(key.scale, 1)
+    let mountainScale = min(key.scale, 2)
 
     let skyRenderer = ImageRenderer(
       content: SummitSkyLayer(width: width, height: height, horizon: horizon))
-    skyRenderer.scale = key.scale
+    skyRenderer.scale = skyScale
     skyRenderer.isOpaque = true
+    skyRenderer.colorMode = .nonLinear
+    skyRenderer.allowedDynamicRange = .standard
 
     let mountainRenderer = ImageRenderer(
       content: SummitMountainLayer(
         width: width, fullHeight: height, top: mountainTop, height: mountainHeight, horizon: horizon
       ))
-    mountainRenderer.scale = key.scale
+    mountainRenderer.scale = mountainScale
     mountainRenderer.isOpaque = false
+    mountainRenderer.colorMode = .nonLinear
+    mountainRenderer.allowedDynamicRange = .standard
 
     guard let sky = skyRenderer.cgImage, let mountains = mountainRenderer.cgImage else {
       return nil
@@ -267,10 +277,14 @@ private struct SummitBackdrop: Equatable {
       let sunRenderer = ImageRenderer(content: SunPlate().frame(width: 76, height: 76).padding(40))
       sunRenderer.scale = key.scale
       sunRenderer.isOpaque = false
+      sunRenderer.colorMode = .nonLinear
+      sunRenderer.allowedDynamicRange = .standard
       sun = sunRenderer.cgImage
     }
 
-    return Self(key: key, sky: sky, mountains: mountains, sun: sun)
+    return Self(
+      key: key, skyScale: skyScale, mountainScale: mountainScale,
+      sky: sky, mountains: mountains, sun: sun)
   }
 }
 
@@ -377,7 +391,7 @@ private struct SummitSky: View, Equatable {
     let mountainTop = (height * 0.35).rounded(.down)
     ZStack(alignment: .top) {
       if let backdrop, backdrop.key.compact == compact {
-        Image(decorative: backdrop.sky, scale: backdrop.key.scale)
+        Image(decorative: backdrop.sky, scale: backdrop.skyScale)
         if !compact {
           ZStack {
             Circle().stroke(.white.opacity(progress > 0 ? 0.35 : 0), lineWidth: 1)
@@ -394,7 +408,7 @@ private struct SummitSky: View, Equatable {
           }
           .offset(y: horizon - 75)
         }
-        Image(decorative: backdrop.mountains, scale: backdrop.key.scale)
+        Image(decorative: backdrop.mountains, scale: backdrop.mountainScale)
           .offset(y: mountainTop)
       }
     }.frame(height: height).accessibilityHidden(true).allowsHitTesting(false)
@@ -477,24 +491,20 @@ struct Today: View {
     NavigationStack {
       List {
         Section {
-          TimelineView(.periodic(from: .now, by: 60)) { time in
-            let next = store.scheduledWorkout(from: time.date, sessions: workouts)
-            let featured = store.active ?? next?.workout ?? fallback
-            let state = heroState(featured, scheduled: next?.date)
-            ScheduleCard(state: state, allowsMenu: featured != nil) {
-              store.start(featured ?? .routine("Workout", []))
-            } edit: {
-              editingSchedule = true
-            }
+          let next = store.scheduledWorkout(from: todayDate, sessions: workouts)
+          let featured = store.active ?? next?.workout ?? fallback
+          let state = heroState(featured, scheduled: next?.date)
+          ScheduleCard(state: state, allowsMenu: featured != nil) {
+            store.start(featured ?? .routine("Workout", []))
+          } edit: {
+            editingSchedule = true
           }
           .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }.listSectionMargins(.horizontal, 20)
         Section {
-          TimelineView(.periodic(from: .now, by: 60)) { time in
-            Week(date: time.date, workouts: $workouts) { editingSchedule = true }
-          }
-          .contextMenu { scheduleAction }
-          .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+          Week(date: todayDate, workouts: $workouts) { editingSchedule = true }
+            .contextMenu { scheduleAction }
+            .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }.listSectionMargins(.horizontal, 20)
         Section {
           ForEach(store.routines) { routine in

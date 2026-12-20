@@ -45,6 +45,12 @@ enum HistoryNotes {
     private var calls = 0
     private var chars = 0
 
+    func reset() {
+      session = nil
+      calls = 0
+      chars = 0
+    }
+
     func extract(_ lines: [String], context: String) async throws -> NoteBatch {
       guard SystemLanguageModel.default.isAvailable else {
         throw DatabaseError(
@@ -69,9 +75,7 @@ enum HistoryNotes {
         chars += prompt.count + content.context.count + content.rows.count * 64
         return content
       } catch {
-        session = nil
-        calls = 0
-        chars = 0
+        reset()
         throw error
       }
     }
@@ -304,6 +308,7 @@ enum HistoryNotes {
         else { throw DatabaseError(errorDescription: "Incomplete extraction.") }
       } catch {
         try Task.checkCancellation()
+        extractor?.reset()
         guard lines.count > 1 else {
           throw DatabaseError(
             errorDescription: "Note \(processed + 1): \(error.localizedDescription)")
