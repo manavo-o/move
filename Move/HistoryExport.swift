@@ -124,7 +124,7 @@ final class HistoryExport: Sendable {
     let d = Int(doy - (153 * mp + 2) / 5 + 1)
     let m = Int(mp + (mp < 10 ? 3 : -9))
     let year = y + (m <= 2 ? 1 : 0)
-    guard (0...9999).contains(year) else { return false }
+    guard (1583...9999).contains(year) else { return false }
     let hour = secsOfDay / 3600
     let rem = secsOfDay - hour * 3600
     let minute = rem / 60
