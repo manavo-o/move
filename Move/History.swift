@@ -65,6 +65,66 @@ private struct HistoryRowView: View, Equatable {
   }
 }
 
+@MainActor
+private final class HistoryRowRevealTracker {
+  private var activeID: String?
+  private var hideActive: (() -> Void)?
+
+  func reveal(id: String, hide: @escaping () -> Void) {
+    if activeID != id {
+      let previousHide = hideActive
+      activeID = id
+      hideActive = hide
+      previousHide?()
+    } else {
+      hideActive = hide
+    }
+  }
+
+  func hide(id: String) {
+    if activeID == id {
+      activeID = nil
+      hideActive = nil
+    }
+  }
+}
+
+private struct HistoryListRow: View, Equatable {
+  let item: HistoryDisplayRow
+  let compactDate: Bool
+  let revealTracker: HistoryRowRevealTracker
+  let onDelete: (SessionRow) -> Void
+  @State private var isRevealed = false
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.item == rhs.item && lhs.compactDate == rhs.compactDate
+  }
+
+  var body: some View {
+    let row = item.row
+    NavigationLink(value: row.id) {
+      HistoryRowView(
+        item: item, isRevealed: isRevealed, compactDate: compactDate
+      ).equatable()
+    }
+    .swipeActions(allowsFullSwipe: false) {
+      Button("Delete", systemImage: "trash") { onDelete(row) }.tint(.red)
+    } onPresentationChanged: { visible in
+      if visible {
+        isRevealed = true
+        revealTracker.reveal(id: row.id) { isRevealed = false }
+      } else {
+        isRevealed = false
+        revealTracker.hide(id: row.id)
+      }
+    }
+    .onDisappear {
+      isRevealed = false
+      revealTracker.hide(id: row.id)
+    }
+  }
+}
+
 struct History: View {
   @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(Store.self) var store
@@ -74,7 +134,7 @@ struct History: View {
   @State private var loadedTerm = ""
   @State private var loadedRevision = -1
   @State private var importing = false
-  @State private var revealedSession: String?
+  @State private var revealTracker = HistoryRowRevealTracker()
   @State private var deleting: SessionRow?
   @State private var more = false
   var body: some View {
@@ -82,25 +142,17 @@ struct History: View {
     NavigationStack {
       List {
         ForEach(rows) { item in
-          let row = item.row
-          NavigationLink {
-            SessionDestination(id: row.id)
-          } label: {
-            HistoryRowView(
-              item: item, isRevealed: revealedSession == row.id, compactDate: compactDate
-            ).equatable()
-          }
-          .swipeActions(allowsFullSwipe: false) {
-            Button("Delete", systemImage: "trash") { deleting = row }.tint(.red)
-          } onPresentationChanged: { visible in
-            if visible { revealedSession = row.id }
-            else if revealedSession == row.id { revealedSession = nil }
-          }
+          HistoryListRow(
+            item: item,
+            compactDate: compactDate,
+            revealTracker: revealTracker
+          ) { deleting = $0 }.equatable()
         }
         if more && loadedTerm == search && loadedRevision == store.revision {
           ProgressView().id(rows.last?.id).task { await load(after: rows.last?.row, replace: false) }
         }
       }.scrollEdgeEffectHidden(true, for: .bottom)
+        .navigationDestination(for: String.self) { SessionDestination(id: $0) }
         .contentMargins(.bottom, 24, for: .scrollContent)
         .navigationTitle("History")
         .toolbarTitleDisplayMode(.inlineLarge)
@@ -314,6 +366,43 @@ func nearestLiftPoint(in points: [LiftPoint], to date: Date) -> LiftPoint? {
   return date.timeIntervalSince(before.date) <= after.date.timeIntervalSince(date) ? before : after
 }
 
+private struct StrengthSection: View, Equatable {
+  let revision: Int
+  let names: [String]
+  let selectedName: String
+  let unit: String
+  let scale: Double
+  @Binding var selected: String
+  @Binding var days: Int
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.revision == rhs.revision && lhs.selectedName == rhs.selectedName
+      && lhs.unit == rhs.unit && lhs.scale == rhs.scale && lhs.days == rhs.days
+  }
+
+  var body: some View {
+    Section {
+      if names.isEmpty {
+        ContentUnavailableView {
+          Label("No lifts yet", systemImage: "chart.xyaxis.line")
+        } description: {
+          Text("Finish a workout to see your best weight and reps for each exercise.")
+        }
+      } else {
+        Picker("Exercise", selection: Binding(get: { selectedName }, set: { selected = $0 })) {
+          ForEach(names, id: \.self) { Text($0) }
+        }
+        .id("exercise")
+        StrengthChart(name: selectedName, unit: unit, scale: scale, days: $days)
+          .equatable()
+          .id(selectedName)
+      }
+    } header: {
+      Text("Strength").font(.title2.bold()).foregroundStyle(Color.primary).textCase(nil)
+    }
+  }
+}
+
 struct Progress: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(Store.self) var store
@@ -321,6 +410,8 @@ struct Progress: View {
   @State private var group = ""
   @State private var days = 0
   @State private var cachedNames = [String]()
+  @State private var cachedGroupCounts = [String: Int]()
+  @State private var cachedMaxGroupCount = 1
   @State private var cachedRevision = -1
   @State private var cachedGroup = ""
   @State private var cachedGroupRevision = -1
@@ -328,7 +419,10 @@ struct Progress: View {
 
   private func refreshNames() {
     let sorted = store.totals.keys.sorted()
+    let summary = MuscleMap.summary(from: store.totals)
     cachedNames = sorted
+    cachedGroupCounts = summary.counts
+    cachedMaxGroupCount = summary.maxCount
     cachedRevision = store.revision
     refreshMatches(using: sorted)
   }
@@ -340,31 +434,27 @@ struct Progress: View {
   }
 
   var body: some View {
-    let names = cachedRevision == store.revision && (!cachedNames.isEmpty || store.totals.isEmpty)
-      ? cachedNames : store.totals.keys.sorted()
-    let name = names.contains(selected) ? selected : names.first ?? ""
+    let cacheValid = cachedRevision == store.revision
+    let names = cacheValid ? cachedNames : store.totals.keys.sorted()
+    let summary = cacheValid
+      ? (counts: cachedGroupCounts, maxCount: cachedMaxGroupCount)
+      : MuscleMap.summary(from: store.totals)
+    let name = store.totals[selected] != nil ? selected : names.first ?? ""
     NavigationStack {
       ScrollViewReader { proxy in
         List {
+          StrengthSection(
+            revision: store.revision,
+            names: names,
+            selectedName: name,
+            unit: store.unit,
+            scale: store.scale,
+            selected: $selected,
+            days: $days
+          ).equatable()
           Section {
-            if names.isEmpty {
-              ContentUnavailableView {
-                Label("No lifts yet", systemImage: "chart.xyaxis.line")
-              } description: {
-                Text("Finish a workout to see your best weight and reps for each exercise.")
-              }
-            } else {
-              Picker("Exercise", selection: Binding(get: { name }, set: { selected = $0 })) {
-                ForEach(names, id: \.self) { Text($0) }
-              }
-              .id("exercise")
-              StrengthChart(name: name, unit: store.unit, scale: store.scale, days: $days).id(name)
-            }
-          } header: {
-            Text("Strength").font(.title2.bold()).foregroundStyle(Color.primary).textCase(nil)
-          }
-          Section {
-            MuscleMap(totals: store.totals, group: $group)
+            MuscleMap(groupCounts: summary.counts, maxCount: summary.maxCount, group: $group)
+              .equatable()
               .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
             if !group.isEmpty {
               let matches = cachedGroup == group && cachedGroupRevision == store.revision
@@ -410,7 +500,195 @@ struct Progress: View {
   }
 }
 
-struct StrengthChart: View {
+private struct StrengthReadout: View {
+  let current: LiftPoint
+  let metricUnit: String
+  let metricScale: Double
+  let compact: Bool
+
+  var body: some View {
+    let metric = HStack(alignment: .firstTextBaseline, spacing: 6) {
+      Text(current.value * metricScale, format: .number.precision(.fractionLength(0...2)))
+        .font(.system(.largeTitle, design: .rounded, weight: .bold)).monospacedDigit()
+        .lineLimit(1).minimumScaleFactor(0.6)
+      Text(metricUnit).font(.headline).foregroundStyle(.secondary).fixedSize()
+    }
+    let date = Text(current.date, format: .dateTime.month().day().year())
+      .foregroundStyle(.secondary)
+    if compact {
+      HStack(alignment: .firstTextBaseline) {
+        metric.fixedSize()
+        Spacer()
+        date.fixedSize()
+      }
+    } else {
+      VStack(alignment: .leading, spacing: 4) {
+        metric
+        date
+      }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+  }
+}
+
+private struct StaticStrengthPlot: View, Equatable {
+  private static let areaGradient = LinearGradient(
+    colors: [Color.ember.opacity(0.22), Color.ember.opacity(0.01)],
+    startPoint: .top,
+    endPoint: .bottom
+  )
+  private static let lineStyle = StrokeStyle(lineWidth: 2.5, lineCap: .round)
+
+  let points: [LiftPoint]
+  let metrics: ChartMetrics
+  let metricUnit: String
+  let metricScale: Double
+  let plotVersion: Int
+  @Binding var selection: Date?
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.plotVersion == rhs.plotVersion && lhs.metricScale == rhs.metricScale
+      && lhs.metricUnit == rhs.metricUnit && lhs.metrics.baseline == rhs.metrics.baseline
+      && lhs.metrics.upper == rhs.metrics.upper
+  }
+
+  var body: some View {
+    Chart {
+      ForEach(points) { point in
+        AreaMark(
+          x: .value("Date", point.date),
+          yStart: .value(metricUnit, metrics.baseline),
+          yEnd: .value(metricUnit, point.value * metricScale)
+        )
+        .foregroundStyle(Self.areaGradient)
+        .interpolationMethod(.linear)
+        LineMark(
+          x: .value("Date", point.date),
+          y: .value(metricUnit, point.value * metricScale)
+        )
+        .foregroundStyle(Color.ember)
+        .interpolationMethod(.linear)
+        .lineStyle(Self.lineStyle)
+        .symbolSize(points.count < 35 ? 28 : 0)
+        .symbol(.circle)
+      }
+    }
+    .chartXScale(range: .plotDimension(padding: 10))
+    .chartYScale(domain: metrics.baseline...metrics.upper)
+    .chartOverlay { proxy in
+      StrengthScrubOverlay(
+        proxy: proxy,
+        points: points,
+        metricScale: metricScale,
+        selection: $selection
+      )
+    }
+  }
+}
+
+private struct StrengthScrubOverlay: View {
+  private static let ruleStyle = StrokeStyle(lineWidth: 1, dash: [4, 4])
+
+  let proxy: ChartProxy
+  let points: [LiftPoint]
+  let metricScale: Double
+  @Binding var selection: Date?
+  @State private var isScrubbing = false
+
+  private func select(at location: CGPoint, in plotFrame: CGRect) {
+    guard plotFrame.width > 0 else { return }
+    let xPosition = min(max(0, location.x - plotFrame.minX), plotFrame.width)
+    if let date = proxy.value(atX: xPosition, as: Date.self) {
+      selection = date
+    }
+  }
+
+  var body: some View {
+    let current = selection.flatMap { nearestLiftPoint(in: points, to: $0) } ?? points.last
+    GeometryReader { geometry in
+      if let plotAnchor = proxy.plotFrame {
+        let plotFrame = geometry[plotAnchor]
+        ZStack(alignment: .topLeading) {
+          Color.clear.contentShape(Rectangle())
+          if let current,
+            let position = proxy.position(for: (current.date, current.value * metricScale))
+          {
+            let pointX = plotFrame.minX + position.x
+            let pointY = plotFrame.minY + position.y
+            if selection != nil {
+              Path { path in
+                path.move(to: CGPoint(x: pointX, y: plotFrame.minY))
+                path.addLine(to: CGPoint(x: pointX, y: plotFrame.maxY))
+              }
+              .stroke(Color.ember.opacity(0.4), style: Self.ruleStyle)
+              .accessibilityHidden(true)
+            }
+            Circle()
+              .fill(Color.ember)
+              .frame(width: 9, height: 9)
+              .position(x: pointX, y: pointY)
+              .accessibilityHidden(true)
+          }
+        }
+        .gesture(
+          SpatialTapGesture().onEnded { value in
+            select(at: value.location, in: plotFrame)
+          }
+        )
+        .simultaneousGesture(
+          DragGesture(minimumDistance: 6)
+            .onChanged { value in
+              if !isScrubbing {
+                guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                isScrubbing = true
+              }
+              select(at: value.location, in: plotFrame)
+            }
+            .onEnded { _ in
+              isScrubbing = false
+              selection = nil
+            }
+        )
+      }
+    }
+  }
+}
+
+private struct InteractiveStrengthPlot: View {
+  let points: [LiftPoint]
+  let metrics: ChartMetrics
+  let metricUnit: String
+  let metricScale: Double
+  let plotVersion: Int
+  let compact: Bool
+  @State private var selection: Date?
+
+  var body: some View {
+    let current = selection.flatMap { nearestLiftPoint(in: points, to: $0) } ?? points.last
+    VStack(spacing: 12) {
+      if let current {
+        StrengthReadout(
+          current: current,
+          metricUnit: metricUnit,
+          metricScale: metricScale,
+          compact: compact
+        )
+      }
+      StaticStrengthPlot(
+        points: points,
+        metrics: metrics,
+        metricUnit: metricUnit,
+        metricScale: metricScale,
+        plotVersion: plotVersion,
+        selection: $selection
+      )
+      .equatable()
+      .frame(height: 190)
+    }
+    .onChange(of: plotVersion) { selection = nil }
+  }
+}
+
+struct StrengthChart: View, Equatable {
   @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(Store.self) var store
   let name: String
@@ -422,8 +700,13 @@ struct StrengthChart: View {
   @State private var shownReps = false
   @State private var points = [LiftPoint]()
   @State private var metrics = ChartMetrics(points: [], scale: 1)
-  @State private var selection: Date?
+  @State private var plotVersion = 0
   @State private var loading = true
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.name == rhs.name && lhs.unit == rhs.unit && lhs.scale == rhs.scale
+      && lhs.days == rhs.days
+  }
 
   init(name: String, unit: String, scale: Double, days: Binding<Int>) {
     self.name = name
@@ -436,8 +719,6 @@ struct StrengthChart: View {
   var body: some View {
     let metricUnit = shownReps ? (isTimed ? "sec" : "reps") : unit
     let metricScale = shownReps ? 1.0 : scale
-    let current =
-      selection.flatMap { nearestLiftPoint(in: points, to: $0) } ?? points.last
     VStack(spacing: 12) {
       Picker(
         "Metric",
@@ -457,28 +738,6 @@ struct StrengthChart: View {
         Text("1Y").tag(365)
         Text("All").tag(0)
       }.pickerStyle(.segmented)
-      if let current, !loading {
-        let metric = HStack(alignment: .firstTextBaseline, spacing: 6) {
-          Text(current.value * metricScale, format: .number.precision(.fractionLength(0...2)))
-            .font(.system(.largeTitle, design: .rounded, weight: .bold)).monospacedDigit()
-            .lineLimit(1).minimumScaleFactor(0.6)
-          Text(metricUnit).font(.headline).foregroundStyle(.secondary).fixedSize()
-        }
-        let date = Text(current.date, format: .dateTime.month().day().year())
-          .foregroundStyle(.secondary)
-        if typeSize >= .xxLarge {
-          VStack(alignment: .leading, spacing: 4) {
-            metric
-            date
-          }.frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-          HStack(alignment: .firstTextBaseline) {
-            metric.fixedSize()
-            Spacer()
-            date.fixedSize()
-          }
-        }
-      }
       if loading {
         ProgressView().frame(minHeight: points.count > 1 ? 242 : 64)
       } else if points.isEmpty {
@@ -487,45 +746,35 @@ struct StrengthChart: View {
           Button("Show All") { days = 0 }.buttonStyle(.bordered)
         }
       } else if points.count == 1 {
+        if let only = points.last {
+          StrengthReadout(
+            current: only,
+            metricUnit: metricUnit,
+            metricScale: metricScale,
+            compact: typeSize < .xxLarge
+          )
+        }
         Label("One workout in this period. Trends appear after two.", systemImage: "chart.line.uptrend.xyaxis")
           .font(.subheadline).foregroundStyle(.secondary)
           .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
       } else {
-        Chart {
-          ForEach(points) { point in
-            AreaMark(x: .value("Date", point.date), yStart: .value(metricUnit, metrics.baseline),
-              yEnd: .value(metricUnit, point.value * metricScale))
-              .foregroundStyle(LinearGradient(colors: [Color.ember.opacity(0.22), Color.ember.opacity(0.01)],
-                startPoint: .top, endPoint: .bottom))
-              .interpolationMethod(.linear)
-            LineMark(x: .value("Date", point.date), y: .value(metricUnit, point.value * metricScale))
-              .foregroundStyle(Color.ember)
-              .interpolationMethod(.linear)
-              .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round))
-              .symbolSize(points.count < 35 ? 28 : 0)
-              .symbol(.circle)
-          }
-          if let current {
-            if selection != nil {
-              RuleMark(x: .value("Date", current.date)).foregroundStyle(Color.ember.opacity(0.4))
-                .lineStyle(StrokeStyle(dash: [4, 4]))
-            }
-            PointMark(x: .value("Date", current.date), y: .value(metricUnit, current.value * metricScale))
-              .foregroundStyle(Color.ember).symbolSize(80)
-          }
-        }
-        .chartXScale(range: .plotDimension(padding: 10))
-        .chartYScale(domain: metrics.baseline...metrics.upper)
-        .chartXSelection(value: $selection).frame(height: 190)
+        InteractiveStrengthPlot(
+          points: points,
+          metrics: metrics,
+          metricUnit: metricUnit,
+          metricScale: metricScale,
+          plotVersion: plotVersion,
+          compact: typeSize < .xxLarge
+        )
       }
     }
     .onChange(of: scale) { _, newScale in
       if !shownReps {
         metrics = ChartMetrics(points: points, scale: newScale)
+        plotVersion &+= 1
       }
     }
     .task(id: "\(days)-\(userReps.map(String.init) ?? "auto")-\(store.revision)") {
-      selection = nil
       loading = true
       let start =
         days == 0
@@ -541,10 +790,12 @@ struct StrengthChart: View {
         shownReps = result.isReps
         points = result.points
         metrics = ChartMetrics(points: result.points, scale: result.isReps ? 1.0 : scale)
+        plotVersion &+= 1
         loading = false
       } catch is CancellationError { return } catch {
         points = []
         metrics = ChartMetrics(points: [], scale: 1.0)
+        plotVersion &+= 1
         loading = false
         store.error = error.localizedDescription
       }
