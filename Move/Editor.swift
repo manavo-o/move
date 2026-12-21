@@ -139,7 +139,6 @@ struct WorkoutKeyboard: View {
       }
       .padding(.horizontal, 20)
       .padding(.vertical, 10)
-      .background(.regularMaterial)
     }
   }
 }
