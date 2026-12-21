@@ -8,7 +8,7 @@ final class CancellationToken: Sendable {
   func cancel() { cancelled.withLock { $0 = true } }
 }
 
-struct LiftPoint: Identifiable, Sendable {
+struct LiftPoint: Identifiable, Sendable, Encodable {
   let date: Date
   let value: Double
   var id: Date { date }

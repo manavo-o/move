@@ -4,7 +4,7 @@ Move is a strength training log for iPhone. Plan a routine, see what you lifted 
 
 Your journal lives on your phone. You can log workouts and review progress offline without creating an account.
 
-[Download the latest release](https://github.com/manavo-o/move/releases/latest) · [Build with Xcode](#run-move) · [Import a training log](docs/imports.md) · [Report an issue](https://github.com/manavo-o/move/issues)
+[Download the latest release](https://github.com/manavo-o/move/releases/latest) · [Build with Xcode](#run-move) · [Import a training log](docs/imports.md) · [Connect an AI client](#connect-an-ai-client-with-mcp) · [Report an issue](https://github.com/manavo-o/move/issues)
 
 <p align="center">
   <img src="docs/images/today.png" alt="Today showing the next routine, weekly goal and saved routines" width="30%">
@@ -24,7 +24,7 @@ cd move
 open Move.xcodeproj
 ```
 
-Select the **Move** scheme, choose an iPhone simulator running iOS 27 and press **⌘R**. You don’t need XcodeGen or the Python companion to run the app.
+Select the **Move** scheme, choose an iPhone simulator running iOS 27 and press **⌘R**. You don’t need XcodeGen or the Rust companion to run the app.
 
 For a physical iPhone, select your development team for **Move** and **MoveRest**. If the bundle IDs are unavailable, choose a unique app ID and use the same ID with `.Rest` appended for the extension. The app target uses HealthKit. See [device setup and testing](docs/development.md).
 
@@ -56,13 +56,26 @@ Plank 3x45
 
 [Workout guide](docs/workouts.md) covers targets, exercise swaps, timers and Apple Health.
 
+## Connect an AI client with MCP
+
+Move’s optional Rust companion gives an MCP client on your Mac access to your iPhone journal over Wi-Fi. It starts **read-only**. Ask “What did I lift on my last leg day?” or “How has my bench press changed since June?” The companion includes a [skill for AI clients](Companion/skills/move-journal/SKILL.md) with examples for logging sets and reading progress.
+
+1. On an Apple silicon Mac, download the companion ZIP from the [latest release](https://github.com/manavo-o/move/releases/latest), extract it into a permanent folder and open Terminal there. The binary is ad hoc signed and unnotarized. You can also [build it from source](docs/companion.md#set-up-once) with Cargo.
+2. Run `./move-mcp --config`. Add the printed `move` entry to your client’s MCP configuration and restart the client. If you used the Python companion, replace its old entry.
+3. On the same Wi-Fi network, open **Today → Settings → MCP Companion** on iPhone. Choose your access level, then tap **Start Sharing**.
+4. Run `./move-mcp --pair` on the Mac and paste the code at the hidden prompt. Keep the code out of chat. Leave the sharing screen open while you work.
+
+**Allow Journal Changes** lets a trusted client add, edit and permanently delete completed workouts and routines. It can also change your schedule, weekly goal, rest timer and display units. Try “Save a routine called Lower with three sets of 6–8 squats at 60 kg and schedule it for Tuesday.”
+
+Leaving the screen or putting Move in the background ends sharing. Pair again for each session. A client may send results to its model provider. For offline summaries and routine drafts, see the [companion guide and tool list](docs/companion.md).
+
 ## Your data
 
 Move stores the journal locally in SQLite. Before deleting the app or changing phones, use **History → Export History → Save to Files**. The JSON Lines export contains completed workouts. It excludes routines, settings and the active session. [Back up or restore history](docs/imports.md#back-up-and-restore).
 
 - **Apple Health** is optional. Move requests write access to save new strength workouts with start and end times. It does not read your Health data.
 - **Apple Intelligence** can interpret free-form logs on supported devices. Structured routine text and table imports work without it.
-- **MCP companion** lets a desktop client query an exported exercise summary or connect to a temporary sharing session. [Set up the companion](docs/companion.md) to review access and permissions.
+- **MCP companion** lets an AI client review progress, log workouts, manage routines and schedule training during a temporary sharing session. [Set up the companion](docs/companion.md) to review access and permissions.
 
 ## Development
 

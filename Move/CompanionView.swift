@@ -11,10 +11,10 @@ struct CompanionView: View {
   var body: some View {
     Form {
       Section {
-        Toggle("Allow Creating Routines", isOn: $writable).disabled(session.running)
+        Toggle("Allow Journal Changes", isOn: $writable).disabled(session.running)
       } footer: {
         Text(
-          "Anyone with the code can read your routines and workout history over Wi-Fi. Only share it with a trusted computer."
+          "Anyone with the code can read your routines and workout history over Wi-Fi. With changes enabled, they can also add, edit and permanently delete workouts and routines, change your schedule and update training settings."
         )
       }
       Section {
@@ -52,7 +52,7 @@ struct CompanionView: View {
         }
       } footer: {
         Text(
-          "On your computer, run the companion’s pair command and paste the code. Keep this screen open. Leaving it or putting Move in the background ends sharing."
+          "On your computer, run move-mcp --pair and paste the code. Keep this screen open. Leaving it or putting Move in the background ends sharing."
         )
       }
     }

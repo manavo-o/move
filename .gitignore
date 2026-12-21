@@ -6,3 +6,4 @@ xcuserdata/
 
 .venv/
 __pycache__/
+Companion/target/

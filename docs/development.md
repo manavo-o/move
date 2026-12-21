@@ -11,7 +11,7 @@
 | [Move/Store.swift](../Move/Store.swift) and [Move/Database.swift](../Move/Database.swift) | Workout state, local persistence and queries |
 | [Move/History.swift](../Move/History.swift) | History, workout details and progress charts |
 | [Shared](../Shared) and [Rest](../Rest) | Timer state and the WidgetKit extension |
-| [Companion](../Companion) | Optional Python MCP server and its tests |
+| [Companion](../Companion) | Optional Rust MCP server and its tests |
 
 ## Device setup
 
@@ -33,7 +33,7 @@ The [UI tests](../UITests/Flow.swift) use a separate journal. In a Debug build, 
 
 Check alarm sound and Live Activity controls on a locked iPhone. Use a device with Apple Intelligence available to test notes extraction. Test Apple Health separately with permission allowed and denied.
 
-Before committing, run `python3 Scripts/check_no_comments.py`. For companion changes, run the [Python checks](companion.md#verify-the-companion).
+Before committing, run `python3 Scripts/check_no_comments.py`. For companion changes, run the [companion checks](companion.md#verify-the-companion).
 
 ## Release and renewal
 

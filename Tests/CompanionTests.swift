@@ -3,6 +3,23 @@ import XCTest
 @testable import Move
 
 final class CompanionTests: XCTestCase {
+  @MainActor func testAllMutationsRequireWriteAccess() async throws {
+    let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite")) }
+    let store = Store(url: url)
+    for method in [
+      "create_workout", "update_workout", "delete_workout", "create_routine", "update_routine",
+      "delete_routine", "update_plan",
+    ] {
+      let request = CompanionAPI.decode(try JSONEncoder().encode(["method": method]))
+      XCTAssertEqual(request?.isWrite, true)
+      let response = await CompanionAPI.reply(to: request, store: store, writable: false)
+      XCTAssertEqual(
+        try JSONDecoder().decode([String: String].self, from: response)["error"],
+        "Write access is off on iPhone")
+    }
+  }
+
   @MainActor func testRoutineAccessAndPersistence() async throws {
     let url = URL.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: url.appendingPathExtension("sqlite")) }

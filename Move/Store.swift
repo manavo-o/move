@@ -688,7 +688,9 @@ private final class ReaderQueue {
     }
   }
 
-  @MainActor private func commit(_ next: Journal, workout: Workout? = nil) async throws {
+  @MainActor private func commit(
+    _ next: Journal, workout: Workout? = nil, edit: ((inout Journal) throws -> Void)? = nil
+  ) async throws {
     guard !committing else { throw DatabaseError(errorDescription: "Journal busy. Try again.") }
     committing = true
     defer {
@@ -711,7 +713,7 @@ private final class ReaderQueue {
     batchingBase = true
     defer { batchingBase = false }
     if !changedBaseDuringCommit && !changedActiveDuringCommit {
-      if routines.count != next.routines.count || routines.map(\.id) != next.routines.map(\.id) {
+      if edit != nil || routines.count != next.routines.count || routines.map(\.id) != next.routines.map(\.id) {
         routines = next.routines
       }
       if schedule != next.schedule { schedule = next.schedule }
@@ -729,9 +731,23 @@ private final class ReaderQueue {
         withMutation(keyPath: \.active) { activeState = nil }
       }
       if let end = workout.ended, end > workout.started { healthQueue?.append(workout.id) }
+    } else if let edit {
+      var merged = snapshot()
+      try edit(&merged)
+      routines = merged.routines
+      schedule = merged.schedule
+      goal = merged.goal
+      rest = merged.rest
+      pounds = merged.pounds
     } else if let routine = next.routines.last {
       routines.append(routine)
     }
+  }
+
+  @MainActor func editPlan(_ edit: @escaping (inout Journal) throws -> Void) async throws {
+    var next = snapshot()
+    try edit(&next)
+    try await commit(next, edit: edit)
   }
 
   @MainActor func addRoutine(_ routine: Workout) async throws {

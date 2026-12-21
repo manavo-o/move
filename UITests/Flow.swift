@@ -501,7 +501,7 @@ extension Flow {
     if !companion.isHittable { app.swipeUp() }
     companion.tap()
     XCTAssertTrue(app.buttons["Start Sharing"].waitForExistence(timeout: 5))
-    XCTAssertEqual(app.switches["Allow Creating Routines"].firstMatch.value as? String, "0")
+    XCTAssertEqual(app.switches["Allow Journal Changes"].firstMatch.value as? String, "0")
   }
 }
 
