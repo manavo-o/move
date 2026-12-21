@@ -31,6 +31,7 @@ struct HistoryEditor: View {
   @State private var error: String?
   @State private var saving = false
   @State private var adding = false
+  @FocusState private var editing: WorkoutField?
   let saved: (Workout) -> Void
 
   var body: some View {
@@ -39,13 +40,14 @@ struct HistoryEditor: View {
     let unit = store.unit
     NavigationStack {
       Form {
-        TextField("Workout name", text: $draft.name)
+        TextField("Workout name", text: $draft.name).focused($editing, equals: .name)
         ForEach(draft.exercises.enumerated(), id: \.element.id) { exerciseIndex, lift in
           let timed = lift.timed
           Section {
             ForEach(lift.sets.enumerated(), id: \.element.id) { setIndex, item in
               HistorySetRow(
                 snapshot: item,
+                editing: $editing,
                 exerciseIndex: exerciseIndex,
                 setIndex: setIndex,
                 entry: $draft.exercises[exerciseIndex].sets[setIndex],
@@ -69,9 +71,10 @@ struct HistoryEditor: View {
             HStack {
               Text(lift.name)
               Spacer()
-              Button("Remove \(lift.name)", systemImage: "trash", role: .destructive) {
+              RemoveHistoryExercise(name: lift.name) {
+                editing = nil
                 draft.exercises.removeAll { $0.id == lift.id }
-              }.labelStyle(.iconOnly).frame(minHeight: 44)
+              }
             }
           }.listSectionSeparator(.hidden, edges: .bottom)
         }
@@ -80,6 +83,10 @@ struct HistoryEditor: View {
       }
       .navigationTitle("Edit Workout").navigationBarTitleDisplayMode(.inline)
       .scrollDismissesKeyboard(.interactively)
+      .gesture(DismissKeyboardTap())
+      .safeAreaBar(edge: .bottom, spacing: 0) {
+        WorkoutKeyboard(workout: draft, editing: $editing)
+      }
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
         ToolbarItem(placement: .confirmationAction) {
@@ -113,8 +120,28 @@ struct HistoryEditor: View {
   }
 }
 
+private struct RemoveHistoryExercise: View {
+  let name: String
+  let remove: () -> Void
+  @State private var confirming = false
+
+  var body: some View {
+    Button(role: .destructive) {
+      confirming = true
+    } label: {
+      Label("Remove \(name)", systemImage: "trash")
+        .labelStyle(.iconOnly).frame(width: 44, height: 44).contentShape(Rectangle())
+    }
+    .confirmationDialog("Remove \(name) and all its sets?", isPresented: $confirming, titleVisibility: .visible) {
+      Button("Remove Exercise", role: .destructive, action: remove)
+      Button("Keep Exercise") {}
+    }
+  }
+}
+
 private struct HistorySetRow: View, Equatable {
   let snapshot: Entry
+  var editing: FocusState<WorkoutField?>.Binding
   let exerciseIndex: Int
   let setIndex: Int
   @Binding var entry: Entry
@@ -138,7 +165,9 @@ private struct HistorySetRow: View, Equatable {
   }
 
   @ViewBuilder private var fields: some View {
-    LabeledContent(unit) {
+    HStack {
+      Text(unit).accessibilityHidden(true)
+      Spacer(minLength: 4)
       TextField(
         "0",
         value: Binding<Double?>(
@@ -146,11 +175,15 @@ private struct HistorySetRow: View, Equatable {
           set: { entry.weight = ($0 ?? 0) / scale }
         ), format: .number.precision(.fractionLength(0...2))
       ).keyboardType(.decimalPad)
+        .focused(editing, equals: .weight(snapshot.id))
+        .accessibilityLabel("Set \(setIndex + 1) weight in \(unit)")
         .multilineTextAlignment(.trailing).monospacedDigit()
         .padding(.horizontal, 10).frame(minWidth: 70, maxWidth: 100, minHeight: 44)
         .background(.quaternary.opacity(0.55), in: .rect(cornerRadius: 10))
     }
-    LabeledContent(timed ? "Seconds" : "Reps") {
+    HStack {
+      Text(timed ? "Seconds" : "Reps").accessibilityHidden(true)
+      Spacer(minLength: 4)
       TextField(
         "0",
         value: Binding<Int?>(
@@ -158,6 +191,8 @@ private struct HistorySetRow: View, Equatable {
           set: { entry.reps = $0 ?? 0 }
         ), format: .number.grouping(.never)
       ).keyboardType(.numberPad)
+        .focused(editing, equals: .amount(snapshot.id))
+        .accessibilityLabel(timed ? "Set \(setIndex + 1) seconds" : "Set \(setIndex + 1) repetitions")
         .multilineTextAlignment(.trailing).monospacedDigit()
         .padding(.horizontal, 10).frame(minWidth: 70, maxWidth: 100, minHeight: 44)
         .background(.quaternary.opacity(0.55), in: .rect(cornerRadius: 10))

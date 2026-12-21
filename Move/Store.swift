@@ -87,6 +87,7 @@ struct Exercise: Codable, Identifiable, Equatable {
     name = trimmed
   }
 
+  var isComplete: Bool { sets.allSatisfy(\.done) }
   var completed: [Entry] { sets.filter(\.done) }
 }
 
@@ -98,9 +99,6 @@ struct Workout: Codable, Identifiable {
   var started = Date.now
   var ended: Date?
   var completed: [Entry] { exercises.flatMap(\.completed) }
-  var hasPendingSets: Bool {
-    exercises.contains { exercise in exercise.sets.contains { !$0.done } }
-  }
   var completedCount: Int {
     exercises.reduce(0) { $0 + $1.sets.count(where: \.done) }
   }

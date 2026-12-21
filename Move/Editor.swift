@@ -89,6 +89,92 @@ private struct HistoryQuery: Equatable {
   let revision: Int
 }
 
+enum WorkoutField: Hashable {
+  case name
+  case weight(UUID)
+  case amount(UUID)
+}
+
+struct WorkoutKeyboard: View {
+  let workout: Workout
+  var editing: FocusState<WorkoutField?>.Binding
+
+  var body: some View {
+    if let current = editing.wrappedValue {
+      HStack {
+        if current != .name {
+          let fields = workout.exercises.flatMap { exercise in
+            exercise.sets.flatMap { [WorkoutField.weight($0.id), .amount($0.id)] }
+          }
+          if let index = fields.firstIndex(of: current) {
+            HStack(spacing: 0) {
+              Button {
+                editing.wrappedValue = fields[index - 1]
+              } label: {
+                Label("Previous", systemImage: "chevron.up").frame(width: 52, height: 44)
+                  .contentShape(Rectangle())
+              }.disabled(index == 0)
+              Button {
+                editing.wrappedValue = fields[index + 1]
+              } label: {
+                Label("Next", systemImage: "chevron.down").frame(width: 52, height: 44)
+                  .contentShape(Rectangle())
+              }.disabled(index == fields.count - 1)
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .font(.body.weight(.semibold))
+            .glassEffect()
+          }
+        }
+        Spacer()
+        Button {
+          editing.wrappedValue = nil
+        } label: {
+          Text("Done").fontWeight(.medium)
+            .padding(.horizontal, 18).frame(minHeight: 44).contentShape(Capsule())
+        }
+        .buttonStyle(.borderless)
+        .glassEffect(.regular.interactive())
+      }
+      .padding(.horizontal, 20)
+      .padding(.vertical, 10)
+      .background(.regularMaterial)
+    }
+  }
+}
+
+struct DismissKeyboardTap: UIGestureRecognizerRepresentable {
+  final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+      var view = touch.view
+      while let current = view {
+        if current is UITextField || current is UITextView { return false }
+        view = current.superview
+      }
+      return true
+    }
+
+    func gestureRecognizer(
+      _ gestureRecognizer: UIGestureRecognizer,
+      shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool { true }
+  }
+
+  func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
+  func makeUIGestureRecognizer(context: Context) -> UITapGestureRecognizer {
+    let tap = UITapGestureRecognizer()
+    tap.cancelsTouchesInView = false
+    tap.delegate = context.coordinator
+    return tap
+  }
+
+  func handleUIGestureRecognizerAction(_ recognizer: UITapGestureRecognizer, context: Context) {
+    recognizer.view?.window?.endEditing(true)
+  }
+}
+
 struct WorkoutEditor: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.dynamicTypeSize) private var typeSize
@@ -112,7 +198,8 @@ struct WorkoutEditor: View {
   @State private var picking = false
   @State private var discard = false
   @State private var finish = false
-  @FocusState private var editing: Bool
+  @State private var confirmedFinish = false
+  @FocusState private var editing: WorkoutField?
 
   var valid: Bool {
     !workout.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -130,7 +217,7 @@ struct WorkoutEditor: View {
           HStack(spacing: 12) {
             if !live {
               Button {
-                editing = false
+                editing = nil
                 routineIcon = true
               } label: {
                 Image(systemName: workout.displayIcon).font(.title2).frame(width: 44, height: 44)
@@ -140,7 +227,7 @@ struct WorkoutEditor: View {
               .accessibilityLabel("Change Routine Icon")
             }
             TextField("Workout name", text: $workout.name, axis: .vertical).lineLimit(1...3)
-              .font(.title2.bold()).frame(minHeight: 44).focused($editing)
+              .font(.title2.bold()).frame(minHeight: 44).focused($editing, equals: .name)
           }
           if live {
             let layout = typeSize >= .xxLarge
@@ -173,15 +260,8 @@ struct WorkoutEditor: View {
             snapshot: exercise, index: index, exercise: $workout.exercises[index], live: live, editing: $editing,
             previous: priorLabels[exercise.historyKey] ?? [],
             editingTarget: $editingTarget,
-            completedSet: {
-              guard workout.hasPendingSets else {
-                TimerControl.shared.stop()
-                return
-              }
-              TimerControl.shared.start(store.rest, name: exercise.name)
-            },
             revert: {
-              editing = false
+              editing = nil
               guard let name = exercise.priorNames?.last?.name else { return }
               if live {
                 workout.swapRemaining(exercise.id, to: name)
@@ -190,15 +270,15 @@ struct WorkoutEditor: View {
               }
             },
             editIcon: {
-              editing = false
+              editing = nil
               editingIcon = exercise
             },
             editName: {
-              editing = false
+              editing = nil
               if live { swapping = exercise } else { editingName = exercise }
             }
           ) {
-            editing = false
+            editing = nil
             removing = exercise
           }
         }.onMove { workout.exercises.move(fromOffsets: $0, toOffset: $1) }
@@ -222,7 +302,14 @@ struct WorkoutEditor: View {
         }
         if live {
           Section {
-            Button("Discard Workout", role: .destructive) { discard = true }
+            Button("Discard Workout", role: .destructive) {
+              editing = nil
+              discard = true
+            }
+            .confirmationDialog("Discard this workout?", isPresented: $discard, titleVisibility: .visible) {
+              Button("Discard", role: .destructive) { close(save: false) }
+              Button("Keep Working Out") {}
+            }
           }
         }
       }
@@ -368,6 +455,7 @@ struct WorkoutEditor: View {
         }
       }
       .scrollDismissesKeyboard(.interactively)
+      .gesture(DismissKeyboardTap())
       .onReceive(
         NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)
       ) { note in
@@ -387,22 +475,57 @@ struct WorkoutEditor: View {
           }
         }
         ToolbarItem(placement: .confirmationAction) {
-          if editing && live {
-            Button("Done") { editing = false }
-          } else {
-            Button(live ? "Finish" : "Save") {
-              if live {
-                finish = true
-              } else {
-                save()
-                dismiss()
-              }
-            }.disabled(!valid || (live && completedCount == 0))
+          Button(live ? "Finish" : "Save") {
+            editing = nil
+            if live {
+              finish = true
+            } else {
+              save()
+              dismiss()
+            }
           }
+          .disabled(!valid || (live && completedCount == 0))
         }
       }
+      .sheet(isPresented: $finish, onDismiss: {
+        if confirmedFinish {
+          confirmedFinish = false
+          close(save: true)
+        }
+      }) {
+        ScrollView {
+          VStack(spacing: 14) {
+            Text(completedCount == 1 ? "Save 1 completed set?" : "Save \(completedCount) completed sets?")
+              .font(.title2.bold())
+            if completedCount < workout.setCount {
+              Text("Unchecked sets will be left out.").foregroundStyle(.secondary)
+            }
+            Button(role: .confirm) {
+              confirmedFinish = true
+              finish = false
+            } label: {
+              Text("Finish Workout").frame(maxWidth: .infinity)
+            }.buttonStyle(.glassProminent)
+            Button(role: .cancel) {
+              finish = false
+            } label: {
+              Text("Keep Working Out").frame(maxWidth: .infinity)
+            }.buttonStyle(.glass)
+          }
+          .controlSize(.large)
+          .multilineTextAlignment(.center)
+          .padding(24)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .defaultScrollAnchor(.center, for: .alignment)
+        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(280)])
+        .presentationDragIndicator(.visible)
+      }
+      .safeAreaBar(edge: .bottom, spacing: 0) {
+        WorkoutKeyboard(workout: workout, editing: $editing)
+      }
       .safeAreaInset(edge: .bottom, spacing: 0) {
-        if live && !editing {
+        if live && editing == nil {
           RestBar()
         }
       }
@@ -416,18 +539,6 @@ struct WorkoutEditor: View {
           if live { lift.sets = lift.sets.map { $0.unlogged() } }
           workout.exercises.append(lift)
         }
-      }
-      .confirmationDialog("Discard this workout?", isPresented: $discard, titleVisibility: .visible)
-      {
-        Button("Discard", role: .destructive) { close(save: false) }
-      }
-      .confirmationDialog(
-        completedCount == 1 ? "Save 1 completed set?" : "Save \(completedCount) completed sets?", isPresented: $finish,
-        titleVisibility: .visible
-      ) {
-        Button("Finish Workout") { close(save: true) }
-      } message: {
-        Text("Unchecked sets will be left out.")
       }
     }
   }
@@ -482,10 +593,9 @@ struct ExerciseSection: View {
   @Environment(\.dynamicTypeSize) private var typeSize
   @Binding var exercise: Exercise
   let live: Bool
-  var editing: FocusState<Bool>.Binding
+  var editing: FocusState<WorkoutField?>.Binding
   let previous: [String]
   @Binding var editingTarget: Entry?
-  let completedSet: () -> Void
   let revert: () -> Void
   let editIcon: () -> Void
   let editName: () -> Void
@@ -540,11 +650,17 @@ struct ExerciseSection: View {
           haptics: haptics,
           editing: editing,
           editTarget: {
-            editing.wrappedValue = false
+            editing.wrappedValue = nil
             editingTarget = item
           },
-          completedSet: completedSet,
-          allDone: { exercise.sets.allSatisfy(\.done) }
+          completedSet: {
+            if exercise.isComplete {
+              TimerControl.shared.stop()
+            } else {
+              TimerControl.shared.start(store.rest, name: exercise.name)
+            }
+          },
+          allDone: { exercise.isComplete }
         ).equatable()
         if (item.done || !live) && !item.isValid {
           Text("Set \(offset + 1) needs a nonnegative weight and at least one rep or second.")
@@ -581,7 +697,7 @@ struct ExerciseSection: View {
         Menu {
           if live {
             Button("Swap Exercise", systemImage: "arrow.triangle.2.circlepath", action: editName)
-              .disabled(snapshot.sets.allSatisfy(\.done))
+              .disabled(snapshot.isComplete)
           } else {
             Button("Edit Name", systemImage: "pencil", action: editName)
             Button("Change Icon", systemImage: "square.grid.2x2", action: editIcon)
@@ -589,14 +705,15 @@ struct ExerciseSection: View {
           if let prior = snapshot.priorNames?.last {
             Button("Revert Exercise", systemImage: "arrow.uturn.backward", action: revert)
               .accessibilityHint("Return to \(prior.name)")
-              .disabled(live && snapshot.sets.allSatisfy(\.done))
+              .disabled(live && snapshot.isComplete)
           }
           if let first = snapshot.sets.first {
             Button("Edit Targets", systemImage: "target") {
-              editing.wrappedValue = false
+              editing.wrappedValue = nil
               editingTarget = first
             }
           }
+          Divider()
           Button("Remove Exercise", systemImage: "trash", role: .destructive, action: remove)
         } label: {
           Image(systemName: "ellipsis.circle").font(.title3).frame(width: 44, height: 44)
@@ -625,7 +742,7 @@ struct ExerciseSetRow: View, Equatable {
   let unit: String
   let reduceMotion: Bool
   let haptics: Bool
-  var editing: FocusState<Bool>.Binding
+  var editing: FocusState<WorkoutField?>.Binding
   let editTarget: () -> Void
   let completedSet: () -> Void
   let allDone: () -> Bool
@@ -686,10 +803,12 @@ struct ExerciseSetRow: View, Equatable {
             set: { entry.weight = ($0 ?? 0) / scale }),
           format: .number.precision(.fractionLength(0...2))
         )
+        .focused(editing, equals: .weight(item.id))
         .keyboardType(.decimalPad).frame(maxWidth: .infinity, minHeight: 44)
         .background(Color(uiColor: .tertiarySystemGroupedBackground), in: .rect(cornerRadius: 10))
         .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.18)) }
-        .accessibilityLabel("Set \(index) weight")
+        .accessibilityLabel("Set \(index) weight in \(unit)")
+        .accessibilityIdentifier("Set \(index) weight")
         if large { Text(timed ? "Seconds" : "Reps") }
         TextField(
           "",
@@ -697,13 +816,14 @@ struct ExerciseSetRow: View, Equatable {
             get: { item.reps == 0 ? nil : item.reps },
             set: { entry.reps = $0 ?? 0 }), format: .number.grouping(.never)
         )
+        .focused(editing, equals: .amount(item.id))
         .keyboardType(.numberPad).frame(maxWidth: .infinity, minHeight: 44)
         .background(Color(uiColor: .tertiarySystemGroupedBackground), in: .rect(cornerRadius: 10))
         .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.18)) }
-        .accessibilityLabel("Set \(index) repetitions or seconds")
+        .accessibilityLabel(timed ? "Set \(index) seconds" : "Set \(index) repetitions")
         .accessibilityHint("Target \(item.goal.label)")
         Button {
-          editing.wrappedValue = false
+          editing.wrappedValue = nil
           entry.toggleCompletion()
           if entry.done { completedSet() }
         } label: {
@@ -725,7 +845,7 @@ struct ExerciseSetRow: View, Equatable {
           }
           .accessibilityLabel(item.done ? "Undo set \(index)" : "Complete set \(index)")
       }
-    }.multilineTextAlignment(.center).textFieldStyle(.plain).monospacedDigit().focused(editing)
+    }.multilineTextAlignment(.center).textFieldStyle(.plain).monospacedDigit()
       .listRowBackground(
         Color(uiColor: .secondarySystemGroupedBackground)
           .overlay(Color.green.opacity(live && item.done && item.isValid ? 0.09 : 0))

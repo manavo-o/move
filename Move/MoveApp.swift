@@ -605,6 +605,7 @@ struct Today: View {
           }
         }
       }
+      .safeAreaPadding(.bottom, 24)
       .modifier(SummitBackground(
         progress: min(1, CGFloat(workouts.count) / CGFloat(max(1, store.goal))), compact: compact))
       .environment(\.colorScheme, .dark)
