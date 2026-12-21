@@ -4,7 +4,7 @@
 
 ## Plan a week
 
-Create a routine on **Today**. Add an exercise, tap a set’s target and choose a fixed count or a range. Use **Apply to All Sets** for straight sets. You can also import a [routine from text](imports.md#routine-text).
+Create a routine on **Today**. Tap an exercise to see its sets. Tap a target to choose a fixed count or a range. **Apply** changes one set. **Apply All** copies the target to every set of that exercise. You can also import a [routine from text](imports.md#routine-text).
 
 Hold **Weekly Goal** and choose **Edit Schedule**. Assign a routine or **Rest** to each weekday. The schedule repeats weekly. Leave every day on **Rest** to return to automatic suggestions. The weekly goal in Settings is a separate count of workouts.
 

@@ -188,6 +188,7 @@ struct WorkoutEditor: View {
   @State private var loadedRoutineName: String?
   @State private var loadedRoutineRevision = -1
   @State private var loadedLiftRevision = -1
+  @State private var exercisePath: [Int] = []
   @State private var removing: Exercise?
   @State private var swapping: Exercise?
   @State private var editingName: Exercise?
@@ -200,6 +201,11 @@ struct WorkoutEditor: View {
   @State private var confirmedFinish = false
   @FocusState private var editing: WorkoutField?
 
+  private var editorTitle: String {
+    if live { return "Workout" }
+    return store.routines.contains { $0.id == workout.id } ? "Edit Routine" : "Routine"
+  }
+
   var valid: Bool {
     !workout.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       && !workout.exercises.isEmpty
@@ -210,7 +216,7 @@ struct WorkoutEditor: View {
 
   var body: some View {
     let completedCount = live ? workout.completedCount : 0
-    NavigationStack {
+    NavigationStack(path: $exercisePath) {
       List {
         Section {
           HStack(spacing: 12) {
@@ -225,9 +231,15 @@ struct WorkoutEditor: View {
               .buttonStyle(.borderless)
               .accessibilityLabel("Change Routine Icon")
             }
-            TextField("Workout name", text: $workout.name, axis: .vertical).lineLimit(1...3)
-              .font(.title2.bold()).frame(minHeight: 44).focused($editing, equals: .name)
+            VStack(alignment: .leading, spacing: 3) {
+              TextField("Workout name", text: $workout.name, axis: .vertical).lineLimit(1...3)
+                .font(.title2.bold()).focused($editing, equals: .name)
+              if !live && !workout.exercises.isEmpty {
+                Text(summary(workout)).font(.subheadline).foregroundStyle(.secondary)
+              }
+            }.frame(minHeight: 44)
           }
+          .listRowInsets(.vertical, workout.exercises.isEmpty ? nil : 6)
           if live {
             let layout = typeSize >= .xxLarge
               ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
@@ -255,30 +267,21 @@ struct WorkoutEditor: View {
           if let lastWorkout { PreviousWorkout(previous: lastWorkout) }
         }
         ForEach(workout.exercises.enumerated(), id: \.element.id) { index, exercise in
-          ExerciseSection(
-            snapshot: exercise, index: index, exercise: $workout.exercises[index], live: live, editing: $editing,
-            previous: priorLabels[exercise.historyKey] ?? [],
-            editingTarget: $editingTarget,
-            revert: {
-              editing = nil
-              guard let name = exercise.priorNames?.last?.name else { return }
-              if live {
-                workout.swapRemaining(exercise.id, to: name)
-              } else if let i = workout.exercises.firstIndex(where: { $0.id == exercise.id }) {
-                _ = workout.exercises[i].restoreName(name)
+          if live {
+            exerciseSection(index, exercise)
+          } else {
+            NavigationLink(value: index) {
+              HStack(spacing: 12) {
+                if let icon = exercise.icon {
+                  Image(systemName: icon).foregroundStyle(Color.ember).accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                  Text(exercise.name).font(.body.weight(.medium))
+                  Text(exercise.targetSummary).font(.subheadline).foregroundStyle(.secondary)
+                }
               }
-            },
-            editIcon: {
-              editing = nil
-              editingIcon = exercise
-            },
-            editName: {
-              editing = nil
-              if live { swapping = exercise } else { editingName = exercise }
             }
-          ) {
-            editing = nil
-            removing = exercise
+            .accessibilityIdentifier("Exercise \(exercise.name)")
           }
         }.onMove { workout.exercises.move(fromOffsets: $0, toOffset: $1) }
         if workout.exercises.isEmpty {
@@ -286,9 +289,7 @@ struct WorkoutEditor: View {
             Image(systemName: "dumbbell.fill").font(.largeTitle).foregroundStyle(Color.ember)
               .accessibilityHidden(true)
             Text("Choose your first exercise").font(.headline)
-            Button {
-              picking = true
-            } label: {
+            Button(action: addExercise) {
               HStack(spacing: 8) {
                 Image(systemName: "plus").accessibilityHidden(true)
                 Text("Add Exercise")
@@ -297,7 +298,7 @@ struct WorkoutEditor: View {
           }.multilineTextAlignment(.center).padding(.vertical, 24).frame(maxWidth: .infinity)
             .listRowBackground(Color.clear)
         } else {
-          Button("Add Exercise", systemImage: "plus") { picking = true }
+          Button("Add Exercise", systemImage: "plus", action: addExercise)
         }
         if live {
           Section {
@@ -312,108 +313,12 @@ struct WorkoutEditor: View {
           }
         }
       }
-      .task(
-        id: HistoryQuery(
-          name: workout.name,
-          keys: LiftHistoryKeys(exercises: workout.exercises),
-          revision: store.revision)
-      ) {
-        let name = workout.name
-        let revision = store.revision
-        let needRoutine = loadedRoutineRevision != revision || loadedRoutineName != name
-        let resetLifts = loadedLiftRevision != revision
-        let keys = Set(workout.exercises.map(\.historyKey))
-        let missing = resetLifts ? keys : keys.subtracting(queriedKeys)
-        if needRoutine && name.isEmpty {
-          lastWorkout = nil
-          loadedRoutineName = name
-          loadedRoutineRevision = revision
+      .listSectionSpacing(workout.exercises.isEmpty ? .default : .custom(12))
+      .contentMargins(.top, workout.exercises.isEmpty ? nil : 8, for: .scrollContent)
+      .navigationDestination(for: Int.self) { index in
+        if workout.exercises.indices.contains(index) {
+          exerciseSection(index, workout.exercises[index])
         }
-        let fetchRoutine = needRoutine && !name.isEmpty
-        guard fetchRoutine || !missing.isEmpty else {
-          if resetLifts {
-            priorSets = [:]
-            priorLabels = [:]
-            queriedKeys = []
-            loadedLiftRevision = revision
-          }
-          return
-        }
-        if fetchRoutine, loadedRoutineRevision == revision, loadedRoutineName != nil,
-          loadedRoutineName != name
-        {
-          do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-        }
-        let fetchedLifts: [String: PreviousSets]?
-        if fetchRoutine && !missing.isEmpty {
-          guard
-            let (routineResult, liftsResult) = try? await store.read({
-              try $0.previous(routine: name, lifts: missing)
-            }), !Task.isCancelled
-          else { return }
-          lastWorkout = routineResult
-          loadedRoutineName = name
-          loadedRoutineRevision = revision
-          fetchedLifts = liftsResult
-        } else if fetchRoutine {
-          guard let routineResult = try? await store.read({ try $0.workout(routine: name) }),
-            !Task.isCancelled
-          else { return }
-          lastWorkout = routineResult
-          loadedRoutineName = name
-          loadedRoutineRevision = revision
-          fetchedLifts = nil
-        } else {
-          guard
-            let liftsResult = try? await store.read({
-              try $0.previous(routine: "", lifts: missing).1
-            }), !Task.isCancelled
-          else { return }
-          fetchedLifts = liftsResult
-        }
-        if let fetched = fetchedLifts {
-          let scale = store.scale
-          let unit = store.unit
-          if resetLifts {
-            priorSets = fetched
-            var labels = [String: [String]]()
-            labels.reserveCapacity(fetched.count)
-            for (key, value) in fetched {
-              labels[key] = Self.formatPrevious(
-                value.sets, timed: key.localizedCaseInsensitiveContains("plank"), scale: scale,
-                unit: unit)
-            }
-            priorLabels = labels
-            queriedKeys = missing
-            loadedLiftRevision = revision
-          } else {
-            for (key, value) in fetched {
-              priorSets[key] = value
-              priorLabels[key] = Self.formatPrevious(
-                value.sets, timed: key.localizedCaseInsensitiveContains("plank"), scale: scale,
-                unit: unit)
-            }
-            queriedKeys.formUnion(missing)
-          }
-        } else if resetLifts {
-          priorSets = [:]
-          priorLabels = [:]
-          queriedKeys = []
-          loadedLiftRevision = revision
-        }
-      }
-      .onChange(of: store.pounds) { rebuildPriorLabels() }
-      .alert(
-        "Remove exercise?",
-        isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-        presenting: removing
-      ) { item in
-        Button("Remove", role: .destructive) {
-          workout.exercises.removeAll { $0.id == item.id }
-        }
-        Button("Cancel", role: .cancel) {}
-      } message: { item in
-        Text("Remove \(item.name) and all its sets from this \(live ? "workout" : "routine")?")
       }
       .sheet(item: $swapping) { original in
         SwapPicker(original: original) { name in
@@ -442,7 +347,7 @@ struct WorkoutEditor: View {
           let lift = workout.exercises[index]
           TargetEditor(
             goal: item.goal, timed: lift.timed,
-            multiple: lift.sets.count > 1
+            setCount: lift.sets.count
           ) { target, all in
             var sets = lift.sets
             for i in sets.indices where all || sets[i].id == item.id {
@@ -465,7 +370,7 @@ struct WorkoutEditor: View {
           if field.isFirstResponder { field.selectAll(nil) }
         }
       }
-      .navigationTitle(live ? "Workout" : "Routine")
+      .navigationTitle(editorTitle)
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
@@ -540,6 +445,143 @@ struct WorkoutEditor: View {
         }
       }
     }
+    .alert(
+      "Remove exercise?",
+      isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+      presenting: removing
+    ) { item in
+      Button("Remove", role: .destructive) {
+        exercisePath.removeAll()
+        workout.exercises.removeAll { $0.id == item.id }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: { item in
+      Text("Remove \(item.name) and all its sets from this \(live ? "workout" : "routine")?")
+    }
+    .task(
+      id: HistoryQuery(
+        name: workout.name,
+        keys: LiftHistoryKeys(exercises: workout.exercises),
+        revision: store.revision)
+    ) {
+      let name = workout.name
+      let revision = store.revision
+      let needRoutine = loadedRoutineRevision != revision || loadedRoutineName != name
+      let resetLifts = loadedLiftRevision != revision
+      let keys = Set(workout.exercises.map(\.historyKey))
+      let missing = resetLifts ? keys : keys.subtracting(queriedKeys)
+      if needRoutine && name.isEmpty {
+        lastWorkout = nil
+        loadedRoutineName = name
+        loadedRoutineRevision = revision
+      }
+      let fetchRoutine = needRoutine && !name.isEmpty
+      guard fetchRoutine || !missing.isEmpty else {
+        if resetLifts {
+          priorSets = [:]
+          priorLabels = [:]
+          queriedKeys = []
+          loadedLiftRevision = revision
+        }
+        return
+      }
+      if fetchRoutine, loadedRoutineRevision == revision, loadedRoutineName != nil,
+        loadedRoutineName != name
+      {
+        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+      }
+      let fetchedLifts: [String: PreviousSets]?
+      if fetchRoutine && !missing.isEmpty {
+        guard
+          let (routineResult, liftsResult) = try? await store.read({
+            try $0.previous(routine: name, lifts: missing)
+          }), !Task.isCancelled
+        else { return }
+        lastWorkout = routineResult
+        loadedRoutineName = name
+        loadedRoutineRevision = revision
+        fetchedLifts = liftsResult
+      } else if fetchRoutine {
+        guard let routineResult = try? await store.read({ try $0.workout(routine: name) }),
+          !Task.isCancelled
+        else { return }
+        lastWorkout = routineResult
+        loadedRoutineName = name
+        loadedRoutineRevision = revision
+        fetchedLifts = nil
+      } else {
+        guard
+          let liftsResult = try? await store.read({
+            try $0.previous(routine: "", lifts: missing).1
+          }), !Task.isCancelled
+        else { return }
+        fetchedLifts = liftsResult
+      }
+      if let fetched = fetchedLifts {
+        let scale = store.scale
+        let unit = store.unit
+        if resetLifts {
+          priorSets = fetched
+          var labels = [String: [String]]()
+          labels.reserveCapacity(fetched.count)
+          for (key, value) in fetched {
+            labels[key] = Self.formatPrevious(
+              value.sets, timed: key.localizedCaseInsensitiveContains("plank"), scale: scale,
+              unit: unit)
+          }
+          priorLabels = labels
+          queriedKeys = missing
+          loadedLiftRevision = revision
+        } else {
+          for (key, value) in fetched {
+            priorSets[key] = value
+            priorLabels[key] = Self.formatPrevious(
+              value.sets, timed: key.localizedCaseInsensitiveContains("plank"), scale: scale,
+              unit: unit)
+          }
+          queriedKeys.formUnion(missing)
+        }
+      } else if resetLifts {
+        priorSets = [:]
+        priorLabels = [:]
+        queriedKeys = []
+        loadedLiftRevision = revision
+      }
+    }
+    .onChange(of: store.pounds) { rebuildPriorLabels() }
+  }
+
+  private func exerciseSection(_ index: Int, _ exercise: Exercise) -> some View {
+    ExerciseSection(
+      snapshot: exercise, index: index, exercise: $workout.exercises[index], live: live, editing: $editing,
+      previous: priorLabels[exercise.historyKey] ?? [],
+      editingTarget: $editingTarget,
+      revert: {
+        editing = nil
+        guard let name = exercise.priorNames?.last?.name else { return }
+        if live {
+          workout.swapRemaining(exercise.id, to: name)
+        } else if let i = workout.exercises.firstIndex(where: { $0.id == exercise.id }) {
+          _ = workout.exercises[i].restoreName(name)
+        }
+      },
+      editIcon: {
+        editing = nil
+        editingIcon = exercise
+      },
+      editName: {
+        editing = nil
+        if live { swapping = exercise } else { editingName = exercise }
+      }
+    ) {
+      editing = nil
+      removing = exercise
+    }
+  }
+
+  private func addExercise() {
+    editing = nil
+    picking = true
   }
 
   private static func formatPrevious(
@@ -602,65 +644,94 @@ struct ExerciseSection: View {
   @AppStorage("haptics") private var haptics = true
   private var timed: Bool { snapshot.timed }
   private var large: Bool { typeSize >= .xxLarge }
-  private var sharedGoal: RepTarget? {
-    guard let first = snapshot.sets.first?.goal, snapshot.sets.allSatisfy({ $0.goal == first })
-    else { return nil }
-    return first
-  }
 
   var body: some View {
+    if live {
+      sets
+    } else {
+      List { sets }
+        .navigationTitle(snapshot.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          ToolbarItem(placement: .topBarTrailing) { options }
+        }
+    }
+  }
+
+  private var sets: some View {
     let scale = store.scale
     let unit = store.unit
-    let common = sharedGoal
-    let numberWidth: CGFloat = live && common == nil ? 66 : 28
-    Section {
-      if !large {
+    let common = snapshot.sharedGoal
+    let numberWidth: CGFloat = common == nil ? 66 : 28
+    return Section {
+      if live {
+        HStack {
+          if let icon = snapshot.icon {
+            Image(systemName: icon).font(.headline).foregroundStyle(Color.ember).accessibilityHidden(true)
+          }
+          let layout =
+            large ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
+          layout {
+            Text(snapshot.name).font(.headline).foregroundStyle(Color.primary).fixedSize(
+              horizontal: false, vertical: true)
+            if let common {
+              Text(common.label + (timed ? " sec" : " reps")).font(.subheadline.weight(.medium))
+                .foregroundStyle(Color.secondary)
+            }
+          }
+          Spacer()
+          options
+        }.listRowInsets(.vertical, 2)
+      }
+      if live && !large {
         HStack(spacing: 6) {
           Text("Set").frame(width: numberWidth, alignment: .leading)
           if !previous.isEmpty { Text("Previous").frame(maxWidth: .infinity) }
-          if live {
-            Text(unit).frame(maxWidth: .infinity)
-            Text(timed ? "Seconds" : "Reps").frame(maxWidth: .infinity)
-            Text("Done").frame(width: 44)
-          } else {
-            Text("Target").frame(maxWidth: .infinity, alignment: .trailing)
-          }
+          Text(unit).frame(maxWidth: .infinity)
+          Text(timed ? "Seconds" : "Reps").frame(maxWidth: .infinity)
+          Text("Done").frame(width: 44)
         }.font(.subheadline.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
           .minimumScaleFactor(0.75)
+          .listRowInsets(.vertical, 4)
+          .environment(\.defaultMinListRowHeight, 0)
       }
       ForEach(snapshot.sets.enumerated(), id: \.element.id) { offset, item in
-        ExerciseSetRow(
-          exerciseIndex: index,
-          exerciseName: snapshot.name,
-          offset: offset,
-          item: item,
-          entry: $exercise.sets[offset],
-          live: live,
-          timed: timed,
-          large: large,
-          accessibilitySize: typeSize.isAccessibilitySize,
-          numberWidth: numberWidth,
-          showPrevious: !previous.isEmpty,
-          prior: previous.indices.contains(offset) ? previous[offset] : nil,
-          showTargetBadge: live && common == nil,
-          scale: scale,
-          unit: unit,
-          reduceMotion: reduceMotion,
-          haptics: haptics,
-          editing: editing,
-          editTarget: {
+        let prior = previous.indices.contains(offset) ? previous[offset] : nil
+        if live {
+          ExerciseSetRow(
+            exerciseIndex: index,
+            exerciseName: snapshot.name,
+            offset: offset,
+            item: item,
+            entry: $exercise.sets[offset],
+            timed: timed,
+            large: large,
+            accessibilitySize: typeSize.isAccessibilitySize,
+            numberWidth: numberWidth,
+            showPrevious: !previous.isEmpty,
+            prior: prior,
+            showTargetBadge: common == nil,
+            scale: scale,
+            unit: unit,
+            reduceMotion: reduceMotion,
+            haptics: haptics,
+            editing: editing,
+            completedSet: {
+              if exercise.isComplete {
+                TimerControl.shared.stop()
+              } else {
+                TimerControl.shared.start(store.rest, name: exercise.name)
+              }
+            },
+            allDone: { exercise.isComplete }
+          ).equatable()
+            .listRowInsets(.vertical, large ? 8 : 5)
+        } else {
+          RoutineSetRow(index: offset + 1, entry: $exercise.sets[offset], timed: timed, prior: prior) {
             editing.wrappedValue = nil
             editingTarget = item
-          },
-          completedSet: {
-            if exercise.isComplete {
-              TimerControl.shared.stop()
-            } else {
-              TimerControl.shared.start(store.rest, name: exercise.name)
-            }
-          },
-          allDone: { exercise.isComplete }
-        ).equatable()
+          }
+        }
         if (item.done || !live) && !item.isValid {
           Text("Set \(offset + 1) needs a nonnegative weight and at least one rep or second.")
             .font(.footnote).foregroundStyle(.red)
@@ -677,49 +748,85 @@ struct ExerciseSection: View {
         exercise.sets.append(
           live ? last.unlogged() : Entry(reps: last.goal.lower, target: last.goal))
       }.listRowSeparator(.hidden, edges: .bottom)
-    } header: {
-      HStack {
-        if let icon = snapshot.icon {
-          Image(systemName: icon).font(.headline).foregroundStyle(Color.ember).accessibilityHidden(true)
-        }
-        let layout =
-          large ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
-        layout {
-          Text(snapshot.name).font(.headline).foregroundStyle(Color.primary).fixedSize(
-            horizontal: false, vertical: true)
-          if live, let common {
-            Text(common.label + (timed ? " sec" : " reps")).font(.subheadline.weight(.medium))
-              .foregroundStyle(Color.secondary)
-          }
-        }
-        Spacer()
-        Menu {
-          if live {
-            Button("Swap Exercise", systemImage: "arrow.triangle.2.circlepath", action: editName)
-              .disabled(snapshot.isComplete)
-          } else {
-            Button("Edit Name", systemImage: "pencil", action: editName)
-            Button("Change Icon", systemImage: "square.grid.2x2", action: editIcon)
-          }
-          if let prior = snapshot.priorNames?.last {
-            Button("Revert Exercise", systemImage: "arrow.uturn.backward", action: revert)
-              .accessibilityHint("Return to \(prior.name)")
-              .disabled(live && snapshot.isComplete)
-          }
-          if let first = snapshot.sets.first {
-            Button("Edit Targets", systemImage: "target") {
-              editing.wrappedValue = nil
-              editingTarget = first
-            }
-          }
-          Divider()
-          Button("Remove Exercise", systemImage: "trash", role: .destructive, action: remove)
-        } label: {
-          Image(systemName: "ellipsis.circle").font(.title3).frame(width: 44, height: 44)
-            .contentShape(Rectangle())
-        }.accessibilityLabel("Options for \(snapshot.name)")
-      }.textCase(nil)
     }.listSectionSeparator(.hidden, edges: .bottom)
+  }
+
+  private var options: some View {
+    Menu {
+      if live {
+        Button("Swap Exercise", systemImage: "arrow.triangle.2.circlepath", action: editName)
+          .disabled(snapshot.isComplete)
+      } else {
+        Button("Edit Name", systemImage: "pencil", action: editName)
+        Button("Change Icon", systemImage: "square.grid.2x2", action: editIcon)
+      }
+      if let prior = snapshot.priorNames?.last {
+        Button("Revert Exercise", systemImage: "arrow.uturn.backward", action: revert)
+          .accessibilityHint("Return to \(prior.name)")
+          .disabled(live && snapshot.isComplete)
+      }
+      if let first = snapshot.sets.first {
+        Button("Edit Targets", systemImage: "target") {
+          editing.wrappedValue = nil
+          editingTarget = first
+        }
+      }
+      Divider()
+      Button("Remove Exercise", systemImage: "trash", role: .destructive, action: remove)
+    } label: {
+      Image(systemName: "ellipsis.circle").font(.title3).frame(width: 44, height: 44)
+        .contentShape(Rectangle())
+    }.accessibilityLabel("Options for \(snapshot.name)")
+  }
+}
+
+private struct RoutineSetRow: View {
+  let index: Int
+  @Binding var entry: Entry
+  let timed: Bool
+  let prior: String?
+  let edit: () -> Void
+  @Environment(\.dynamicTypeSize) private var typeSize
+
+  var body: some View {
+    let goal = entry.goal
+    let target = goal.label + (timed ? " sec" : " reps")
+    let layout = typeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading))
+      : AnyLayout(HStackLayout())
+    layout {
+      Button(action: edit) {
+        VStack(alignment: .leading, spacing: 4) {
+          HStack(spacing: 12) {
+            Text("Set \(index)")
+            Text(target).foregroundStyle(.tint)
+          }.monospacedDigit()
+          if let prior {
+            Text("Previous \(prior)").font(.subheadline).foregroundStyle(.secondary)
+          }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Set \(index) target")
+      .accessibilityValue(prior.map { "\(target), previous \($0)" } ?? target)
+      .accessibilityHint("Choose a fixed target or a range")
+      Stepper(
+        "Set \(index) target",
+        value: Binding(
+          get: { entry.goal.lower },
+          set: { lower in
+            let width = entry.goal.upper - entry.goal.lower
+            entry.target = RepTarget(lower: lower, upper: lower + width)
+            entry.reps = lower
+          }),
+        in: 1...max(1, 9999 - (goal.upper - goal.lower))
+      )
+      .labelsHidden()
+      .accessibilityValue(target)
+    }
+    .listRowInsets(.vertical, prior == nil ? 4 : 8)
   }
 }
 
@@ -729,7 +836,6 @@ struct ExerciseSetRow: View, Equatable {
   let offset: Int
   let item: Entry
   @Binding var entry: Entry
-  let live: Bool
   let timed: Bool
   let large: Bool
   let accessibilitySize: Bool
@@ -742,13 +848,12 @@ struct ExerciseSetRow: View, Equatable {
   let reduceMotion: Bool
   let haptics: Bool
   var editing: FocusState<WorkoutField?>.Binding
-  let editTarget: () -> Void
   let completedSet: () -> Void
   let allDone: () -> Bool
 
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.exerciseIndex == rhs.exerciseIndex && lhs.exerciseName == rhs.exerciseName
-      && lhs.offset == rhs.offset && lhs.item == rhs.item && lhs.live == rhs.live
+      && lhs.offset == rhs.offset && lhs.item == rhs.item
       && lhs.timed == rhs.timed && lhs.large == rhs.large
       && lhs.accessibilitySize == rhs.accessibilitySize && lhs.numberWidth == rhs.numberWidth
       && lhs.showPrevious == rhs.showPrevious && lhs.prior == rhs.prior
@@ -784,70 +889,59 @@ struct ExerciseSetRow: View, Equatable {
             .accessibilityLabel("Set \(index) previous \(prior ?? "none")")
         }
       }
-      if !live {
-        Button(action: editTarget) {
-          HStack(spacing: 5) {
-            Text(item.goal.label + (timed ? " sec" : " reps"))
-            Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
-          }.frame(maxWidth: .infinity, minHeight: 44, alignment: large ? .leading : .trailing)
-            .contentShape(Rectangle())
-        }.buttonStyle(.borderless)
-          .accessibilityLabel("Set \(index) target").accessibilityValue(item.goal.label)
-      } else {
-        if large { Text("Weight (\(unit))") }
-        TextField(
-          "",
-          value: Binding<Double?>(
-            get: { item.weight == 0 ? nil : item.weight * scale },
-            set: { entry.weight = ($0 ?? 0) / scale }),
-          format: .number.precision(.fractionLength(0...2))
-        )
-        .focused(editing, equals: .weight(item.id))
-        .keyboardType(.decimalPad).frame(maxWidth: .infinity, minHeight: 44)
-        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: .rect(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.18)) }
-        .accessibilityLabel("Set \(index) weight in \(unit)")
-        .accessibilityIdentifier("Set \(index) weight")
-        if large { Text(timed ? "Seconds" : "Reps") }
-        TextField(
-          "",
-          value: Binding<Int?>(
-            get: { item.reps == 0 ? nil : item.reps },
-            set: { entry.reps = $0 ?? 0 }), format: .number.grouping(.never)
-        )
-        .focused(editing, equals: .amount(item.id))
-        .keyboardType(.numberPad).frame(maxWidth: .infinity, minHeight: 44)
-        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: .rect(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.18)) }
-        .accessibilityLabel(timed ? "Set \(index) seconds" : "Set \(index) repetitions")
-        .accessibilityHint("Target \(item.goal.label)")
-        Button {
-          editing.wrappedValue = nil
-          entry.toggleCompletion()
-          if entry.done { completedSet() }
-        } label: {
-          HStack {
-            Image(systemName: item.done ? "checkmark.circle.fill" : "circle")
-              .contentTransition(.symbolEffect(.replace))
-              .animation(reduceMotion ? nil : .snappy, value: item.done)
-              .font(.title2).foregroundStyle(item.done ? Color.green : Color.secondary)
-              .frame(width: 44, height: 44).contentShape(Rectangle())
-            if accessibilitySize {
-              Text(item.done ? "Undo" : "Complete").font(.body.weight(.medium))
-            }
-          }.contentShape(Rectangle())
-        }.buttonStyle(.plain)
-          .disabled(!item.canComplete && !item.done)
-          .sensoryFeedback(trigger: item.done) { _, completed in
-            guard haptics, completed else { return nil }
-            return allDone() ? .impact(weight: .medium) : .impact(weight: .light)
+      if large { Text("Weight (\(unit))") }
+      TextField(
+        "",
+        value: Binding<Double?>(
+          get: { item.weight == 0 ? nil : item.weight * scale },
+          set: { entry.weight = ($0 ?? 0) / scale }),
+        format: .number.precision(.fractionLength(0...2))
+      )
+      .focused(editing, equals: .weight(item.id))
+      .keyboardType(.decimalPad).frame(maxWidth: .infinity, minHeight: 44)
+      .background(Color(uiColor: .tertiarySystemGroupedBackground), in: .rect(cornerRadius: 10))
+      .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.18)) }
+      .accessibilityLabel("Set \(index) weight in \(unit)")
+      .accessibilityIdentifier("Set \(index) weight")
+      if large { Text(timed ? "Seconds" : "Reps") }
+      TextField(
+        "",
+        value: Binding<Int?>(
+          get: { item.reps == 0 ? nil : item.reps },
+          set: { entry.reps = $0 ?? 0 }), format: .number.grouping(.never)
+      )
+      .focused(editing, equals: .amount(item.id))
+      .keyboardType(.numberPad).frame(maxWidth: .infinity, minHeight: 44)
+      .background(Color(uiColor: .tertiarySystemGroupedBackground), in: .rect(cornerRadius: 10))
+      .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.18)) }
+      .accessibilityLabel(timed ? "Set \(index) seconds" : "Set \(index) repetitions")
+      .accessibilityHint("Target \(item.goal.label)")
+      Button {
+        editing.wrappedValue = nil
+        entry.toggleCompletion()
+        if entry.done { completedSet() }
+      } label: {
+        HStack {
+          Image(systemName: item.done ? "checkmark.circle.fill" : "circle")
+            .contentTransition(.symbolEffect(.replace))
+            .animation(reduceMotion ? nil : .snappy, value: item.done)
+            .font(.title2).foregroundStyle(item.done ? Color.green : Color.secondary)
+            .frame(width: 44, height: 44).contentShape(Rectangle())
+          if accessibilitySize {
+            Text(item.done ? "Undo" : "Complete").font(.body.weight(.medium))
           }
-          .accessibilityLabel(item.done ? "Undo set \(index)" : "Complete set \(index)")
-      }
+        }.contentShape(Rectangle())
+      }.buttonStyle(.plain)
+        .disabled(!item.canComplete && !item.done)
+        .sensoryFeedback(trigger: item.done) { _, completed in
+          guard haptics, completed else { return nil }
+          return allDone() ? .impact(weight: .medium) : .impact(weight: .light)
+        }
+        .accessibilityLabel(item.done ? "Undo set \(index)" : "Complete set \(index)")
     }.multilineTextAlignment(.center).textFieldStyle(.plain).monospacedDigit()
       .listRowBackground(
         Color(uiColor: .secondarySystemGroupedBackground)
-          .overlay(Color.green.opacity(live && item.done && item.isValid ? 0.09 : 0))
+          .overlay(Color.green.opacity(item.done && item.isValid ? 0.09 : 0))
           .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: item.done))
   }
 }
@@ -951,10 +1045,14 @@ private struct TargetEditor: View {
   @Environment(\.dismiss) private var dismiss
   @State var goal: RepTarget
   let timed: Bool
-  let multiple: Bool
+  let setCount: Int
   let apply: (RepTarget, Bool) -> Void
-  @State private var all = false
   @State private var range = false
+
+  private func commit(toAll: Bool) {
+    apply(RepTarget(lower: goal.lower, upper: range ? goal.upper : goal.lower), toAll)
+    dismiss()
+  }
 
   var body: some View {
     NavigationStack {
@@ -975,7 +1073,13 @@ private struct TargetEditor: View {
             }
           }
         }
-        if multiple { Toggle("Apply to All Sets", isOn: $all) }
+        if setCount > 1 {
+          Section {
+            Button("Apply All", systemImage: "checkmark.circle") { commit(toAll: true) }
+          } footer: {
+            Text("Use this target for all \(setCount) sets of this exercise.")
+          }
+        }
       }
       .monospacedDigit()
       .navigationTitle(timed ? "Time Target" : "Rep Target")
@@ -983,10 +1087,7 @@ private struct TargetEditor: View {
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
         ToolbarItem(placement: .confirmationAction) {
-          Button("Apply") {
-            apply(RepTarget(lower: goal.lower, upper: range ? goal.upper : goal.lower), all)
-            dismiss()
-          }
+          Button("Apply") { commit(toAll: false) }
         }
       }
     }

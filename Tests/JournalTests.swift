@@ -7,6 +7,17 @@ import XCTest
 @testable import Move
 
 final class JournalTests: XCTestCase {
+  func testRoutineTargetSummary() {
+    var exercise = Exercise(name: "Squat")
+    XCTAssertEqual(exercise.targetSummary, "3 × 8 reps")
+    exercise.sets[1].target = RepTarget(lower: 8, upper: 12)
+    XCTAssertEqual(exercise.targetSummary, "8, 8–12, 8 reps")
+    exercise.sets = Array(repeating: exercise.sets[1], count: 3)
+    XCTAssertEqual(exercise.targetSummary, "3 × 8–12 reps")
+    exercise.name = "Plank"
+    XCTAssertEqual(exercise.targetSummary, "3 × 8–12 sec")
+  }
+
   func testCustomIconsFollowTheExercise() throws {
     var routine = Workout.routine("Strength", ["Squat"])
     routine.icon = "flame.fill"

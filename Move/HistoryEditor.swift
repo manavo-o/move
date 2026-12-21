@@ -44,6 +44,14 @@ struct HistoryEditor: View {
         ForEach(draft.exercises.enumerated(), id: \.element.id) { exerciseIndex, lift in
           let timed = lift.timed
           Section {
+            HStack {
+              Text(lift.name).font(.headline)
+              Spacer()
+              RemoveHistoryExercise(name: lift.name) {
+                editing = nil
+                draft.exercises.removeAll { $0.id == lift.id }
+              }
+            }.listRowInsets(.vertical, 2)
             ForEach(lift.sets.enumerated(), id: \.element.id) { setIndex, item in
               HistorySetRow(
                 snapshot: item,
@@ -56,6 +64,7 @@ struct HistoryEditor: View {
                 scale: scale,
                 unit: unit
               ).equatable()
+                .listRowInsets(.vertical, stacked ? 8 : 5)
             }.onDelete { indices in
               guard let i = draft.exercises.firstIndex(where: { $0.id == lift.id }) else { return }
               draft.exercises[i].sets.remove(atOffsets: indices)
@@ -67,20 +76,13 @@ struct HistoryEditor: View {
               draft.exercises[i].sets.append(next)
             }.disabled(lift.sets.count >= 50)
               .listRowSeparator(.hidden, edges: .bottom)
-          } header: {
-            HStack {
-              Text(lift.name)
-              Spacer()
-              RemoveHistoryExercise(name: lift.name) {
-                editing = nil
-                draft.exercises.removeAll { $0.id == lift.id }
-              }
-            }
           }.listSectionSeparator(.hidden, edges: .bottom)
         }
         Button("Add Exercise", systemImage: "plus") { adding = true }
           .disabled(draft.exercises.count >= 80)
       }
+      .listSectionSpacing(12)
+      .contentMargins(.top, 8, for: .scrollContent)
       .navigationTitle("Edit Workout").navigationBarTitleDisplayMode(.inline)
       .scrollDismissesKeyboard(.interactively)
       .gesture(DismissKeyboardTap())

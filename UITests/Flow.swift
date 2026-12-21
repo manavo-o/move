@@ -12,10 +12,12 @@ final class Flow: XCTestCase {
     app.buttons["Change Routine Icon"].tap()
     XCTAssertTrue(app.buttons["Dumbbell"].isSelected)
     app.buttons["Flame"].tap()
+    app.buttons["Exercise Bench Press"].firstMatch.tap()
     let options = app.buttons["Options for Bench Press"].firstMatch
     options.tap()
     app.buttons["Change Icon"].tap()
     app.buttons["Bolt"].tap()
+    app.navigationBars.buttons.firstMatch.tap()
     app.buttons["Save"].tap()
     XCTAssertTrue(routine.waitForExistence(timeout: 5))
     app.terminate()
@@ -24,6 +26,7 @@ final class Flow: XCTestCase {
     app.buttons["Change Routine Icon"].tap()
     XCTAssertTrue(app.buttons["Flame"].isSelected)
     app.buttons["Cancel"].firstMatch.tap()
+    app.buttons["Exercise Bench Press"].firstMatch.tap()
     options.tap()
     app.buttons["Change Icon"].tap()
     XCTAssertTrue(app.buttons["Bolt"].isSelected)
@@ -271,12 +274,17 @@ extension Flow {
     app.swipeUp()
     app.buttons["New Routine"].firstMatch.tap()
     XCTAssertFalse(app.buttons["Save"].isEnabled)
+    XCTAssertTrue(app.staticTexts["Choose your first exercise"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["Add Exercise"].isHittable)
+    capture("New routine")
     app.buttons["Add Exercise"].tap()
     let search = app.searchFields.firstMatch
     XCTAssertTrue(search.waitForExistence(timeout: 5))
     search.tap()
     search.typeText("Example Lift")
     app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Create")).firstMatch.tap()
+    app.buttons["Exercise Example Lift"].firstMatch.tap()
+    XCTAssertFalse(app.staticTexts["Choose your first exercise"].exists)
     app.buttons["Add Set"].firstMatch.tap()
     capture("Custom exercise")
     app.buttons["Options for Example Lift"].firstMatch.tap()
@@ -291,6 +299,7 @@ extension Flow {
     XCTAssertTrue(removeAlert.buttons["Remove"].waitForExistence(timeout: 4))
     removeAlert.buttons["Remove"].tap()
     XCTAssertTrue(app.staticTexts["Example Lift"].waitForNonExistence(timeout: 4))
+    XCTAssertTrue(app.staticTexts["Choose your first exercise"].waitForExistence(timeout: 4))
     app.buttons["Cancel"].tap()
   }
 }
@@ -349,21 +358,57 @@ extension Flow {
 }
 
 extension Flow {
+  @MainActor func testIndividualRangeAndApplyAll() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.staticTexts["Upper Body"].firstMatch.tap()
+    let bench = app.buttons["Exercise Bench Press"].firstMatch
+    bench.tap()
+    let first = app.buttons["Set 1 target"].firstMatch
+    let second = app.buttons["Set 2 target"].firstMatch
+    second.tap()
+    app.buttons["Range"].tap()
+    app.buttons["Apply"].tap()
+    XCTAssertEqual(first.value as? String, "8 reps")
+    XCTAssertEqual(second.value as? String, "8–12 reps")
+    app.steppers["Set 2 target"].buttons["Increment"].tap()
+    XCTAssertEqual(second.value as? String, "9–13 reps")
+    app.navigationBars.buttons.firstMatch.tap()
+    XCTAssertTrue(app.staticTexts["8, 9–13, 8 reps"].firstMatch.waitForExistence(timeout: 4))
+    bench.tap()
+    second.tap()
+    app.buttons["Apply All"].tap()
+    XCTAssertEqual(first.value as? String, "9–13 reps")
+    app.navigationBars.buttons.firstMatch.tap()
+    app.buttons["Save"].tap()
+    app.staticTexts["Upper Body"].firstMatch.tap()
+    XCTAssertTrue(app.staticTexts["3 × 9–13 reps"].firstMatch.waitForExistence(timeout: 4))
+  }
+
   @MainActor func testRepRangesAndBlankWeight() {
     continueAfterFailure = false
     let app = XCUIApplication()
     app.launchArguments = ["-testJournal", UUID().uuidString]
     app.launch()
     app.staticTexts["Upper Body"].firstMatch.tap()
+    let bench = app.buttons["Exercise Bench Press"].firstMatch
+    XCTAssertTrue(bench.waitForExistence(timeout: 5))
+    capture("Routine overview")
+    bench.tap()
     let target = app.buttons["Set 1 target"].firstMatch
     XCTAssertTrue(target.waitForExistence(timeout: 6))
+    XCTAssertTrue(app.buttons["Add Set"].firstMatch.isHittable)
+    capture("Edit routine")
     XCTAssertFalse(app.textFields["Set 1 weight"].firstMatch.exists)
     target.tap()
     app.buttons["Range"].tap()
-    app.switches["Apply to All Sets"].firstMatch.coordinate(
-      withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)
-    ).tap()
-    app.buttons["Apply"].tap()
+    capture("Range editor")
+    app.buttons["Apply All"].tap()
+    XCTAssertEqual(app.buttons["Set 3 target"].firstMatch.value as? String, "8–12 reps")
+    app.navigationBars.buttons.firstMatch.tap()
+    XCTAssertTrue(app.staticTexts["3 × 8–12 reps"].firstMatch.waitForExistence(timeout: 5))
     XCTAssertTrue(app.buttons["Start Workout"].waitForExistence(timeout: 5))
     capture("Rep target routine")
     app.buttons["Start Workout"].firstMatch.tap()
@@ -527,6 +572,7 @@ extension Flow {
     app.launchArguments = ["-testJournal", UUID().uuidString]
     app.launch()
     app.staticTexts["Upper Body"].firstMatch.tap()
+    app.buttons["Exercise Bench Press"].firstMatch.tap()
     app.buttons["Options for Bench Press"].firstMatch.tap()
     app.buttons["Edit Name"].tap()
     let field = app.textFields["Exercise name"].firstMatch
@@ -537,9 +583,11 @@ extension Flow {
     app.buttons["Apply"].tap()
     let renamed = app.buttons["Options for Bench Press Test"].firstMatch
     XCTAssertTrue(renamed.waitForExistence(timeout: 4))
+    app.navigationBars.buttons.firstMatch.tap()
     app.buttons["Save"].tap()
     XCTAssertTrue(app.buttons["Save"].waitForNonExistence(timeout: 4))
     app.staticTexts["Upper Body"].firstMatch.tap()
+    app.buttons["Exercise Bench Press Test"].firstMatch.tap()
     XCTAssertTrue(renamed.waitForExistence(timeout: 4))
     renamed.tap()
     app.buttons["Edit Name"].tap()
@@ -547,9 +595,11 @@ extension Flow {
     app.buttons["New exercise"].tap()
     app.buttons["Apply"].tap()
     XCTAssertTrue(app.buttons["Options for Bench Press Test Two"].waitForExistence(timeout: 4))
+    app.navigationBars.buttons.firstMatch.tap()
     app.buttons["Cancel"].tap()
     XCTAssertTrue(app.buttons["Save"].waitForNonExistence(timeout: 4))
     app.staticTexts["Upper Body"].firstMatch.tap()
+    app.buttons["Exercise Bench Press Test"].firstMatch.tap()
     XCTAssertTrue(renamed.waitForExistence(timeout: 4))
   }
 }
@@ -828,6 +878,7 @@ extension Flow {
     app.buttons["Finish Workout"].tap()
     XCTAssertTrue(app.buttons["Minimize"].waitForNonExistence(timeout: 5))
     app.buttons.containing(.staticText, identifier: "Upper Body").firstMatch.tap()
+    app.buttons["Exercise Bench Press"].firstMatch.tap()
     app.buttons["Options for Bench Press"].firstMatch.tap()
     app.buttons["Edit Name"].tap()
     let field = app.textFields["Exercise name"]
@@ -836,6 +887,8 @@ extension Flow {
     field.typeText("Squat")
     XCTAssertTrue(app.staticTexts["Previous sets will come from your last workout with Squat."].waitForExistence(timeout: 5))
     app.buttons["Apply"].tap()
-    XCTAssertTrue(app.staticTexts["Set 1 previous 8 reps"].waitForExistence(timeout: 5))
+    let previous = app.buttons.matching(NSPredicate(format: "label == %@ AND value CONTAINS %@", "Set 1 target", "previous 8 reps"))
+    XCTAssertTrue(previous.firstMatch.waitForExistence(timeout: 5))
+    capture("Routine with previous sets")
   }
 }

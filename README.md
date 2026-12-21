@@ -28,7 +28,7 @@ Select the **Move** scheme, choose an iPhone simulator running iOS 27 and press 
 
 For a physical iPhone, select your development team for **Move** and **MoveRest**. If the bundle IDs are unavailable, choose a unique app ID and use the same ID with `.Rest` appended for the extension. The app target uses HealthKit. See [device setup and testing](docs/development.md).
 
-The IPA on the [1.4.7 release page](https://github.com/manavo-o/move/releases/tag/v1.4.7) is **unsigned**. Both the app and its extension need signing before installation. Building with Xcode handles signing when you select your team.
+The IPA on the [latest release page](https://github.com/manavo-o/move/releases/latest) is **unsigned**. Both the app and its extension need signing before installation. Building with Xcode handles signing when you select your team.
 
 ## Try a workout
 

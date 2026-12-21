@@ -87,6 +87,22 @@ struct Exercise: Codable, Identifiable, Equatable {
     name = trimmed
   }
 
+  var sharedGoal: RepTarget? {
+    guard let first = sets.first?.goal, sets.allSatisfy({ $0.goal == first }) else { return nil }
+    return first
+  }
+
+  var targetSummary: String {
+    guard !sets.isEmpty else { return "No sets" }
+    let unit = timed ? "sec" : "reps"
+    if let sharedGoal {
+      return "\(sets.count) × \(sharedGoal.label) \(unit)"
+    }
+    let targets = sets.prefix(4).map { $0.goal.label }.joined(separator: ", ")
+    if sets.count > 4 { return "\(sets.count) sets · \(targets), … \(unit)" }
+    return "\(targets) \(unit)"
+  }
+
   var isComplete: Bool { sets.allSatisfy(\.done) }
   var completed: [Entry] { sets.filter(\.done) }
 }
