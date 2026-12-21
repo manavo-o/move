@@ -46,12 +46,10 @@ In Settings choose **Export Exercise Summary** and transfer the JSON file to you
 
 ## Verify the companion
 
-After the release build, run these commands from the repository root. Python is used only for independent client interoperability tests. The live test uses Xcode to compile a Swift server with an isolated journal on localhost.
+Run the following from the repository root. Cargo builds the server and a separate Rust client that checks JSON-RPC messages over standard input and output.
 
 ```sh
-cargo test --release --locked --manifest-path Companion/Cargo.toml
-python3.13 -m venv .venv
-.venv/bin/python -m pip install -r Companion/requirements.txt
-.venv/bin/python Companion/test_server.py
-.venv/bin/python Companion/test_live.py
+cargo test --locked -p move-mcp
 ```
+
+The offline test checks summary queries and draft files in a temporary folder. On macOS, the live test uses Xcode to compile a Swift server on localhost. Cargo tests reuse the fixture binary when its source files, Swift target information and macOS SDK version match. Each run creates a new journal and pairing in a temporary home directory. To run only this test, use `cargo test --locked -p move-mcp --test live`.

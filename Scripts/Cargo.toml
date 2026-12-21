@@ -1,0 +1,19 @@
+[package]
+name = "move-tools"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+plist = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tree-sitter = "0.26"
+tree-sitter-python = "0.25"
+wait-timeout = "0.2"
+walkdir = "2"
+rustix = { version = "1", features = ["process", "fs"] }
