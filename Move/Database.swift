@@ -791,14 +791,58 @@ final class Database {
     return result
   }
 
-  func previous(routine: String, lifts: Set<String>) throws -> (Workout?, [String: PreviousSets]) {
+  func lastRoutine(at gym: UUID) throws -> String? {
+    var name: String?
+    try query(
+      "SELECT name FROM session WHERE json_extract(payload,'$.gym.id')=? ORDER BY ended DESC LIMIT 1",
+      [.text(gym.uuidString)]
+    ) { name = text($0) }
+    return name
+  }
+
+  func suggestsIncrease(for exercise: Exercise, gym: UUID?) throws -> Bool {
+    let targets = exercise.sets.map(\.goal)
+    guard !exercise.timed, !targets.isEmpty, targets.allSatisfy({ $0.isRange && $0.isValid })
+    else { return false }
+    var sessions = [[Entry]]()
+    try query(
+      """
+      SELECT session.payload FROM lift JOIN session ON session.id=lift.sessionID
+      WHERE lift.name=? AND coalesce(json_extract(session.payload,'$.gym.id'),'')=?
+      ORDER BY lift.ended DESC, lift.sessionID DESC LIMIT 2
+      """, [.text(exercise.historyKey), .text(gym?.uuidString ?? "")]
+    ) { row in
+      let workout = try decodePayload(Workout.self, row, 0)
+      sessions.append(PreviousSets(session: workout, key: exercise.historyKey).sets)
+    }
+    guard sessions.count == 2, let weight = sessions.first?.first?.weight, weight > 0 else {
+      return false
+    }
+    return sessions.allSatisfy { sets in
+      sets.count == targets.count && zip(sets, targets).allSatisfy { entry, goal in
+        entry.weight == weight && entry.reps >= goal.upper
+      }
+    }
+  }
+
+  private func gymFilter(_ gym: UUID?, args: inout [BindValue]) -> String {
+    guard let gym else { return "" }
+    args.append(.text(gym.uuidString))
+    return " AND (SELECT json_extract(payload,'$.gym.id') FROM session WHERE id=lift.sessionID)=?"
+  }
+
+  func previous(
+    routine: String, lifts: Set<String>, gym: UUID? = nil, separate: Set<String> = []
+  ) throws -> (Workout?, [String: PreviousSets]) {
     try withReadSnapshot {
       let last = routine.isEmpty ? nil : try workout(routine: routine)
       var grouped = [String: [String]]()
       for lift in lifts {
         try checkCancellation()
+        var args = [BindValue.text(lift)]
+        let filter = gymFilter(separate.contains(lift) ? gym : nil, args: &args)
         try query(
-          "SELECT sessionID FROM lift WHERE name=? ORDER BY ended DESC LIMIT 1", [.text(lift)]
+          "SELECT sessionID FROM lift WHERE name=?" + filter + " ORDER BY ended DESC LIMIT 1", args
         ) {
           grouped[text($0), default: []].append(lift)
         }
@@ -881,10 +925,10 @@ final class Database {
   }
 
   private func seriesPoints(
-    name: String, since: Date, reps: Bool, buckets: Int
+    name: String, since: Date, reps: Bool, buckets: Int, gym: UUID? = nil
   ) throws -> [LiftPoint] {
-    let args: [BindValue] = [.text(name), .real(since.timeIntervalSince1970)]
-    let filter = "FROM lift WHERE name=? AND ended>=?"
+    var args: [BindValue] = [.text(name), .real(since.timeIntervalSince1970)]
+    let filter = "FROM lift WHERE name=? AND ended>=?" + gymFilter(gym, args: &args)
     guard let (start, end) = try seriesRange(args: args, filter: filter) else { return [] }
     let span = max(end - start, 1)
     let scale = Double(buckets - 1)
@@ -911,16 +955,16 @@ final class Database {
   }
 
   func seriesWithFallback(
-    name: String, since: Date, preferReps: Bool?, buckets: Int = 130
+    name: String, since: Date, preferReps: Bool?, buckets: Int = 130, gym: UUID? = nil
   ) throws -> (points: [LiftPoint], isReps: Bool) {
     try withReadSnapshot {
       try withCancellationHandler {
         if let preferReps {
-          let points = try seriesPoints(name: name, since: since, reps: preferReps, buckets: buckets)
+          let points = try seriesPoints(name: name, since: since, reps: preferReps, buckets: buckets, gym: gym)
           return (points, preferReps)
         }
-        let args: [BindValue] = [.text(name), .real(since.timeIntervalSince1970)]
-        let filter = "FROM lift WHERE name=? AND ended>=?"
+        var args: [BindValue] = [.text(name), .real(since.timeIntervalSince1970)]
+        let filter = "FROM lift WHERE name=? AND ended>=?" + gymFilter(gym, args: &args)
         guard let (start, end) = try seriesRange(args: args, filter: filter) else {
           return ([], false)
         }

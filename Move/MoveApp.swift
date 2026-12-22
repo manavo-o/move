@@ -482,24 +482,61 @@ struct Today: View {
   @State private var editingSchedule = false
   @State private var draft: Workout?
   @State private var importing = false
-  var fallback: Workout? {
-    let routines = store.routines
-    return routines.first { $0.name != store.latest?.name } ?? routines.first
+  @State private var selectedRoutine: UUID?
+  @State private var lastRoutineAtGym: String?
+
+  private var rotationGym: UUID? {
+    store.gyms.rotateRoutines ? store.gyms.current?.id : nil
+  }
+
+  private var workoutCard: some View {
+    let gym = store.gyms.current
+    let routines = store.routines.map { $0.planned(at: gym) }.filter { !$0.exercises.isEmpty }
+    let next = Journal.scheduledWorkout(
+      schedule: store.schedule, routines: routines, from: todayDate, sessions: workouts)
+    let last = rotationGym == nil ? store.latest?.name : lastRoutineAtGym
+    let fallback = routines.firstIndex { $0.name == last }.map {
+      routines[($0 + 1) % routines.count]
+    } ?? routines.first
+    let chosen = routines.first { $0.id == selectedRoutine }
+    let featured = store.active ?? chosen ?? next?.workout ?? fallback
+    var state = heroState(featured, scheduled: chosen == nil ? next?.date : nil)
+    if store.active == nil {
+      state.gyms = store.gyms.enabled ? store.gyms.locations : []
+      state.gym = gym
+      state.routines = routines.map { .init(id: $0.id, name: $0.name) }
+      state.selection = chosen?.id
+      state.suggested = (next?.workout ?? fallback)?.name
+    }
+    return ScheduleCard(state: state, allowsMenu: featured != nil, choose: { choice in
+      switch choice {
+      case .gym(let id):
+        store.gyms.selected = id
+        selectedRoutine = nil
+      case .routine(let id): selectedRoutine = id
+      }
+    }) {
+      store.start(featured ?? .routine("Workout", []))
+      selectedRoutine = nil
+    } edit: {
+      editingSchedule = true
+    }
+    .task(id: "\(rotationGym?.uuidString ?? "")-\(store.revision)") {
+      lastRoutineAtGym = nil
+      guard let id = rotationGym else { return }
+      let name = try? await store.read { try $0.lastRoutine(at: id) }
+      if !Task.isCancelled { lastRoutineAtGym = name }
+    }
+    .onChange(of: gym?.id) { selectedRoutine = nil }
+    .onChange(of: store.active?.id) { selectedRoutine = nil }
   }
 
   var body: some View {
     NavigationStack {
       List {
         Section {
-          let next = store.scheduledWorkout(from: todayDate, sessions: workouts)
-          let featured = store.active ?? next?.workout ?? fallback
-          let state = heroState(featured, scheduled: next?.date)
-          ScheduleCard(state: state, allowsMenu: featured != nil) {
-            store.start(featured ?? .routine("Workout", []))
-          } edit: {
-            editingSchedule = true
-          }
-          .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+          workoutCard
+            .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }.listSectionMargins(.horizontal, 20)
         Section {
           Week(date: todayDate, workouts: $workouts) { editingSchedule = true }
@@ -519,7 +556,7 @@ struct Today: View {
                 }
                 VStack(alignment: .leading, spacing: 3) {
                   Text(routine.name).font(.headline).foregroundStyle(.primary)
-                  Text(summary(routine, stacked: typeSize.isAccessibilitySize))
+                  Text(summary(routine.planned(at: store.gyms.current), stacked: typeSize.isAccessibilitySize))
                     .font(.subheadline).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 }
@@ -531,6 +568,7 @@ struct Today: View {
               }.contentShape(Rectangle())
             }
             .buttonStyle(RoutineButtonStyle())
+            .listRowInsets(.vertical, typeSize.isAccessibilitySize ? nil : 8)
             .listRowSeparator(.hidden)
             .swipeActions(allowsFullSwipe: false) {
               Button("Delete", systemImage: "trash") { deleting = routine }.tint(.red)
@@ -730,7 +768,9 @@ struct Today: View {
         detail = summary(featured)
       }
     } else {
-      detail = "Add exercises as you go, or build a routine below."
+      detail = store.routines.isEmpty
+        ? "Add exercises as you go, or build a routine below."
+        : "No exercises are available. Edit a routine or start an empty workout."
     }
     let action = active ? "Resume" : featured == nil ? "Empty Workout" : "Start Workout"
     let buttonTitle = typeSize >= .accessibility2 && !active ? "Start" : action
@@ -740,7 +780,21 @@ struct Today: View {
   }
 }
 
+private enum WorkoutChoice {
+  case gym(UUID)
+  case routine(UUID?)
+}
+
 private struct HeroState: Equatable {
+  struct Routine: Identifiable, Equatable {
+    let id: UUID
+    let name: String
+  }
+  var gyms = [Gym]()
+  var gym: Gym?
+  var routines = [Routine]()
+  var selection: UUID?
+  var suggested: String?
   let eyebrow: String
   let title: String
   let detail: String
@@ -753,6 +807,7 @@ private struct HeroState: Equatable {
 @Observable private final class HeroModel {
   var state: HeroState
   var start: () -> Void
+  var choose: (WorkoutChoice) -> Void = { _ in }
 
   init(state: HeroState, start: @escaping () -> Void) {
     self.state = state
@@ -760,10 +815,40 @@ private struct HeroState: Equatable {
   }
 }
 
+private struct WorkoutMenuButton: UIViewRepresentable {
+  let label: String
+  let menu: UIMenu
+
+  func makeUIView(context: Context) -> UIButton {
+    let button = UIButton(type: .custom)
+    button.showsMenuAsPrimaryAction = true
+    button.isAccessibilityElement = true
+    return button
+  }
+
+  func updateUIView(_ button: UIButton, context: Context) {
+    button.accessibilityLabel = label
+    button.menu = menu
+  }
+}
+
 private struct HeroView: View {
   @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let model: HeroModel
+
+  private func routineMenu(_ state: HeroState) -> UIMenu {
+    let suggested = UIAction(
+      title: state.suggested.map { "Suggested · \($0)" } ?? "Suggested",
+      state: state.selection == nil ? .on : .off
+    ) { _ in model.choose(.routine(nil)) }
+    let actions = state.routines.map { routine in
+      UIAction(title: routine.name, state: state.selection == routine.id ? .on : .off) { _ in
+        model.choose(.routine(routine.id))
+      }
+    }
+    return UIMenu(children: [suggested, UIMenu(options: .displayInline, children: actions)])
+  }
 
   var body: some View {
     let state = model.state
@@ -774,7 +859,21 @@ private struct HeroView: View {
         .foregroundStyle(Color(red: 1, green: 0.76, blue: 0.54))
         .contentTransition(.opacity)
         .animation(crossfade, value: state.eyebrow)
-      Text(state.title)
+      Group {
+        if state.routines.count > 1 {
+          HStack(spacing: 7) {
+            Text(state.title)
+            Image(systemName: "chevron.down").font(.headline).foregroundStyle(.secondary)
+          }
+          .frame(minHeight: 44)
+          .accessibilityHidden(true)
+          .overlay {
+            WorkoutMenuButton(label: "Choose Routine, \(state.title)", menu: routineMenu(state))
+          }
+        } else {
+          Text(state.title)
+        }
+      }
         .font(.system(.largeTitle, design: .rounded, weight: .bold))
         .lineLimit(typeSize.isAccessibilitySize ? nil : 2).minimumScaleFactor(0.8)
         .contentTransition(.opacity)
@@ -784,11 +883,28 @@ private struct HeroView: View {
           .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
           .contentTransition(.opacity)
           .animation(crossfade, value: state.detail)
-        Text(state.secondary ?? " ")
-          .opacity(state.secondary == nil ? 0 : 1)
-          .contentTransition(.opacity)
-          .accessibilityHidden(state.secondary == nil)
-          .animation(crossfade, value: state.secondary)
+        if let gym = state.gym {
+          HStack(spacing: 6) {
+            Image(systemName: "building.2")
+            Text(gym.name).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+            Image(systemName: "chevron.down").font(.caption.bold())
+          }
+          .frame(minHeight: 44)
+          .accessibilityHidden(true)
+          .overlay {
+            WorkoutMenuButton(label: "Gym, \(gym.name)", menu: UIMenu(children: state.gyms.map { location in
+              UIAction(title: location.name, state: location.id == gym.id ? .on : .off) { _ in
+                model.choose(.gym(location.id))
+              }
+            }))
+          }
+        } else {
+          Text(state.secondary ?? " ")
+            .opacity(state.secondary == nil ? 0 : 1)
+            .contentTransition(.opacity)
+            .accessibilityHidden(state.secondary == nil)
+            .animation(crossfade, value: state.secondary)
+        }
       }
       .font(.subheadline).foregroundStyle(.white.opacity(0.8))
       Button {
@@ -800,9 +916,9 @@ private struct HeroView: View {
           .frame(minWidth: typeSize.isAccessibilitySize ? nil : 152)
           .animation(crossfade, value: state.buttonTitle)
       }
-      .buttonStyle(.borderedProminent).controlSize(.large).tint(.white).foregroundStyle(.black)
+      .buttonStyle(.glass).controlSize(.large).foregroundStyle(.white)
       .accessibilityLabel(state.action)
-      .padding(.top, typeSize.isAccessibilitySize ? 2 : 12)
+      .padding(.top, typeSize.isAccessibilitySize || state.gym != nil ? 2 : 12)
     }
     .foregroundStyle(.white)
     .multilineTextAlignment(.center)
@@ -815,6 +931,7 @@ private struct HeroView: View {
 private struct ScheduleCard: UIViewControllerRepresentable {
   let state: HeroState
   let allowsMenu: Bool
+  let choose: (WorkoutChoice) -> Void
   let start: () -> Void
   let edit: () -> Void
 
@@ -838,6 +955,7 @@ private struct ScheduleCard: UIViewControllerRepresentable {
         context.coordinator.model.state = state
       }
     }
+    context.coordinator.model.choose = choose
     context.coordinator.model.start = start
     context.coordinator.allowsMenu = allowsMenu
     context.coordinator.edit = edit
@@ -1059,6 +1177,7 @@ struct SettingsView: View {
   @AppStorage("followSystemAppearance") private var followSystemAppearance = false
   @State private var alarmAccess = AlarmManager.shared.authorizationState
   @AppStorage("haptics") private var haptics = true
+  @AppStorage("exerciseRest") private var exerciseRest = false
   @Environment(Store.self) private var store
   @Environment(\.dismiss) var dismiss
   var body: some View {
@@ -1068,7 +1187,7 @@ struct SettingsView: View {
     let card = dark ? Color(white: 0.085) : Color(uiColor: .secondarySystemGroupedBackground)
     NavigationStack {
       Form {
-        Section("Workout") {
+        Section {
           Toggle("Haptics", isOn: $haptics)
           Stepper(
             "Weekly Goal: \(store.goal) workouts", value: $model.goal, in: 1...14)
@@ -1078,10 +1197,11 @@ struct SettingsView: View {
           }
           Picker("Rest Timer", selection: $model.rest) {
             Text("Off").tag(0)
-            ForEach([30, 45, 60, 90, 120, 180, 240, 300], id: \.self) {
+            ForEach(restDurations, id: \.self) {
               Text("\($0) seconds").tag($0)
             }
           }
+          Toggle("Rest by Exercise", isOn: $exerciseRest)
           if store.rest > 0, alarmAccess == .denied,
             let settings = URL(string: UIApplication.openSettingsURLString)
           {
@@ -1089,8 +1209,14 @@ struct SettingsView: View {
               Label("Enable Alarms in Settings", systemImage: "bell.slash")
             }
           }
+        } header: {
+          Text("Workout")
+        } footer: {
+          Text("Rest by Exercise lets you override the default timer when editing a routine.")
         }
         .listRowBackground(card)
+        TrainingSettings()
+          .listRowBackground(card)
         Section("Companion") {
           NavigationLink {
             CompanionView()
@@ -1118,7 +1244,7 @@ struct SettingsView: View {
       .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
-          Button("Done", systemImage: "xmark") { dismiss() }.tint(.primary)
+          Button("Close", systemImage: "xmark") { dismiss() }.tint(.primary)
         }
       }
     }
@@ -1147,5 +1273,135 @@ struct GoalRing: View {
       }
     }.frame(width: size, height: size).animation(reduceMotion ? nil : .smooth, value: fraction)
       .accessibilityHidden(true)
+  }
+}
+
+let restDurations = [30, 45, 60, 90, 120, 180, 240, 300]
+
+private struct TrainingSettings: View {
+  @Environment(Store.self) private var store
+  @AppStorage("progressionHints") private var progression = false
+
+  var body: some View {
+    @Bindable var model = store
+    Section {
+      Toggle("Progressive Overload", isOn: $progression)
+    } footer: {
+      Text("Suggest more weight after two consecutive workouts at the same gym where every set reaches its upper rep target at the same weight.")
+    }
+    Section {
+      Toggle("Multiple Gyms", isOn: $model.gyms.enabled)
+        .disabled(store.active != nil)
+      if store.gyms.enabled {
+        NavigationLink {
+          GymManager()
+        } label: {
+          LabeledContent("Manage Gyms", value: String(store.gyms.locations.count))
+        }
+        .disabled(store.active != nil)
+        if !store.gyms.locations.isEmpty {
+          Toggle("Rotate Routines by Gym", isOn: $model.gyms.rotateRoutines)
+        }
+      }
+    } header: {
+      Text("Gyms")
+    } footer: {
+      if store.active != nil {
+        Text("Finish your workout before changing gyms.")
+      } else if store.gyms.enabled && store.gyms.locations.isEmpty {
+        Text("Add a gym to choose where you train on Today.")
+      } else if store.gyms.enabled {
+        Text("Rotation suggests the next routine based on your last workout at the selected gym. Your schedule takes priority.")
+      } else {
+        Text("Choose where you train on Today. Customize exercise availability and weight history for each gym.")
+      }
+    }
+  }
+}
+
+private struct GymManager: View {
+  @Environment(Store.self) private var store
+  @State private var deleting: Gym?
+
+  var body: some View {
+    List {
+      Section {
+        ForEach(store.gyms.locations) { gym in
+          NavigationLink(gym.name) { GymEditor(gym: gym) }
+            .accessibilityHint("Rename gym")
+            .swipeActions {
+              Button("Delete", systemImage: "trash", role: .destructive) { deleting = gym }
+                .tint(.red)
+            }
+        }
+        NavigationLink {
+          GymEditor(gym: Gym(name: ""))
+        } label: {
+          Label("Add Gym", systemImage: "plus").foregroundStyle(.tint)
+        }
+      } footer: {
+        if store.gyms.locations.isEmpty {
+          Text("Add a place you train, like Home or Campus. You can switch gyms on Today.")
+        } else {
+          Text("Tap a gym to rename it or swipe left to delete it.")
+        }
+      }
+    }
+    .navigationTitle("Gyms")
+    .alert("Delete gym?", isPresented: Binding(
+      get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+    ), presenting: deleting) { gym in
+      Button("Delete", role: .destructive) {
+        store.gyms.locations.removeAll { $0.id == gym.id }
+        if store.gyms.selected == gym.id { store.gyms.selected = nil }
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: { gym in
+      Text("Workouts at \(gym.name) will remain in All Gyms.")
+    }
+  }
+}
+
+private struct GymEditor: View {
+  @Environment(Store.self) private var store
+  @Environment(\.dismiss) private var dismiss
+  @FocusState private var focused: Bool
+  @State var gym: Gym
+
+  private var index: Int? { store.gyms.locations.firstIndex { $0.id == gym.id } }
+  private var name: String { gym.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var duplicate: Bool {
+    store.gyms.locations.contains {
+      $0.id != gym.id && $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame
+    }
+  }
+  private var valid: Bool { !name.isEmpty && name.count <= 60 && !duplicate }
+
+  private func save() {
+    guard valid else { return }
+    let saved = Gym(id: gym.id, name: name)
+    if let index { store.gyms.locations[index] = saved }
+    else { store.gyms.locations.append(saved) }
+    dismiss()
+  }
+
+  var body: some View {
+    Form {
+      Section {
+        TextField("Gym name", text: $gym.name)
+          .focused($focused).submitLabel(.done).onSubmit(save)
+      } footer: {
+        if duplicate { Text("You already have a gym with this name.") }
+        else if name.count > 60 { Text("Use 60 characters or fewer.") }
+      }
+    }
+    .navigationTitle(index == nil ? "New Gym" : "Rename Gym")
+    .navigationBarTitleDisplayMode(.inline)
+    .toolbar {
+      ToolbarItem(placement: .confirmationAction) {
+        Button("Save", action: save).disabled(!valid)
+      }
+    }
+    .onAppear { focused = true }
   }
 }

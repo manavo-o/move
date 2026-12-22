@@ -22,6 +22,7 @@ struct HistoryRecord: Codable, Equatable {
 
   var startedReferenceSeconds: Double?
   var endedReferenceSeconds: Double?
+  var gym: Gym?
 
   static func from(_ workout: Workout) throws -> Self {
     guard let end = workout.ended, workout.started <= end else {
@@ -39,7 +40,7 @@ struct HistoryRecord: Codable, Equatable {
           historyName: lift.historyName,
           historyStartReferenceSeconds: lift.historyStart?.timeIntervalSinceReferenceDate)
       }, startedReferenceSeconds: workout.started.timeIntervalSinceReferenceDate,
-      endedReferenceSeconds: end.timeIntervalSinceReferenceDate)
+      endedReferenceSeconds: end.timeIntervalSinceReferenceDate, gym: workout.gym)
   }
 
   private func restoredDate(_ date: Date, _ exact: Double?) throws -> Date {
@@ -54,7 +55,7 @@ struct HistoryRecord: Codable, Equatable {
     guard let existingEnd = workout.ended, workout.started <= existingEnd else {
       throw DatabaseError(errorDescription: "Check the workout start and end times.")
     }
-    guard id == workout.id, name == workout.name, exercises.count == workout.exercises.count else {
+    guard gym == workout.gym, id == workout.id, name == workout.name, exercises.count == workout.exercises.count else {
       return false
     }
     let expectedStart = try restoredDate(started, startedReferenceSeconds)
@@ -83,7 +84,7 @@ struct HistoryRecord: Codable, Equatable {
     else {
       throw DatabaseError(errorDescription: "Check the workout start and end times.")
     }
-    guard lhs.id == rhs.id, lhs.name == rhs.name,
+    guard lhs.gym == rhs.gym, lhs.id == rhs.id, lhs.name == rhs.name,
       lhs.started.timeIntervalSinceReferenceDate == rhs.started.timeIntervalSinceReferenceDate,
       lhsEnd.timeIntervalSinceReferenceDate == rhsEnd.timeIntervalSinceReferenceDate,
       lhs.exercises.count == rhs.exercises.count
@@ -178,7 +179,7 @@ struct HistoryRecord: Codable, Equatable {
           historyStart: lift.historyStartReferenceSeconds.map(
             Date.init(timeIntervalSinceReferenceDate:))
         )
-      }, started: started, ended: ended)
+      }, started: started, ended: ended, gym: gym)
   }
 
   static func isValidName(_ value: String) -> Bool {
@@ -219,7 +220,7 @@ struct HistoryRecord: Codable, Equatable {
   }
 
   func validate() throws {
-    guard Self.isValidName(name), started <= ended, (1...80).contains(exercises.count),
+    guard gym.map({ Self.isValidName($0.name) }) ?? true, Self.isValidName(name), started <= ended, (1...80).contains(exercises.count),
       exercises.allSatisfy({ lift in
         Self.isValidName(lift.name) && (lift.historyName.map(Self.isValidName) ?? true)
           && (1...50).contains(lift.sets.count)

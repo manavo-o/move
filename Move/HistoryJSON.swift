@@ -916,7 +916,7 @@ struct HistoryJSON {
       break
     }
     guard seenMask == 3, let lower, let upper else { return nil }
-    return RepTarget(lower: lower, upper: upper)
+    return lower == 0 && upper == 0 ? .failure : RepTarget(lower: lower, upper: upper)
   }
 
   private mutating func parseFlatRow(

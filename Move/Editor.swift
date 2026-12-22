@@ -77,7 +77,7 @@ private struct LiftHistoryKeys: Equatable {
   nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
     guard lhs.exercises.count == rhs.exercises.count else { return false }
     for (left, right) in zip(lhs.exercises, rhs.exercises) {
-      if left.historyKey != right.historyKey { return false }
+      if left.historyKey != right.historyKey || left.separateHistory != right.separateHistory { return false }
     }
     return true
   }
@@ -184,6 +184,12 @@ extension View {
   }
 }
 
+struct TargetSelection: Identifiable {
+  let entry: Entry
+  let allSets: Bool
+  var id: UUID { entry.id }
+}
+
 struct WorkoutEditor: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.dynamicTypeSize) private var typeSize
@@ -192,6 +198,7 @@ struct WorkoutEditor: View {
   @Binding var workout: Workout
   var live: Bool
   @State private var lastWorkout: Workout?
+  @State private var loadedSeparate = Set<String>()
   @State private var priorSets = [String: PreviousSets]()
   @State private var priorLabels = [String: [String]]()
   @State private var queriedKeys = Set<String>()
@@ -204,7 +211,7 @@ struct WorkoutEditor: View {
   @State private var editingName: Exercise?
   @State private var editingIcon: Exercise?
   @State private var routineIcon = false
-  @State private var editingTarget: Entry?
+  @State private var editingTarget: TargetSelection?
   @State private var picking = false
   @State private var discard = false
   @State private var finish = false
@@ -220,7 +227,7 @@ struct WorkoutEditor: View {
     !workout.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       && !workout.exercises.isEmpty
       && workout.exercises.allSatisfy { exercise in
-        exercise.sets.allSatisfy { (live && !$0.done) || $0.isValid }
+        exercise.sets.allSatisfy { (live && !$0.done) || $0.isValid || (!live && $0.goal.isFailure) }
       }
   }
 
@@ -247,7 +254,7 @@ struct WorkoutEditor: View {
                 .frame(minHeight: 44)
                 .workoutFieldHitArea(.name, editing: $editing)
               if !live && !workout.exercises.isEmpty {
-                Text(summary(workout)).font(.subheadline).foregroundStyle(.secondary)
+                Text(summary(workout.planned(at: store.gyms.current))).font(.subheadline).foregroundStyle(.secondary)
               }
             }
           }
@@ -274,14 +281,14 @@ struct WorkoutEditor: View {
               save()
               store.pendingStart = workout
               dismiss()
-            }.disabled(!valid)
+            }.disabled(!valid || !workout.exercises.contains { $0.available(at: store.gyms.current) })
           }
           if let lastWorkout { PreviousWorkout(previous: lastWorkout) }
         }
         ForEach(workout.exercises.enumerated(), id: \.element.id) { index, exercise in
           if live {
             exerciseSection(index, exercise)
-          } else {
+          } else if exercise.paused != true {
             NavigationLink(value: index) {
               HStack(spacing: 12) {
                 if let icon = exercise.icon {
@@ -289,11 +296,20 @@ struct WorkoutEditor: View {
                 }
                 VStack(alignment: .leading, spacing: 3) {
                   Text(exercise.name).font(.body.weight(.medium))
-                  Text(exercise.targetSummary).font(.subheadline).foregroundStyle(.secondary)
+                  if let gym = store.gyms.current, !exercise.available(at: gym) {
+                    Text("Unavailable at \(gym.name)").font(.subheadline).foregroundStyle(.secondary)
+                  } else {
+                    Text(exercise.targetSummary).font(.subheadline).foregroundStyle(.secondary)
+                  }
                 }
               }
             }
             .accessibilityIdentifier("Exercise \(exercise.name)")
+            .swipeActions(allowsFullSwipe: false) {
+              Button("Pause", systemImage: "pause.fill") {
+                workout.exercises[index].paused = true
+              }.tint(.orange)
+            }
           }
         }.onMove { workout.exercises.move(fromOffsets: $0, toOffset: $1) }
         if workout.exercises.isEmpty {
@@ -311,6 +327,17 @@ struct WorkoutEditor: View {
             .listRowBackground(Color.clear)
         } else {
           Button("Add Exercise", systemImage: "plus", action: addExercise)
+        }
+        if !live && workout.exercises.contains(where: { $0.paused == true }) {
+          Section("Paused Exercises") {
+            ForEach(workout.exercises.enumerated(), id: \.element.id) { index, exercise in
+              if exercise.paused == true {
+                Button("Resume \(exercise.name)", systemImage: "play.fill") {
+                  workout.exercises[index].paused = nil
+                }
+              }
+            }
+          }
         }
         if live {
           Section {
@@ -353,13 +380,14 @@ struct WorkoutEditor: View {
           workout.exercises[index].editName(name, keepingHistory: keep, matchingHistory: match)
         }
       }
-      .sheet(item: $editingTarget) { item in
+      .sheet(item: $editingTarget) { selection in
+        let item = selection.entry
         if let index = workout.exercises.firstIndex(where: { $0.sets.contains { $0.id == item.id } }
         ) {
           let lift = workout.exercises[index]
           TargetEditor(
             goal: item.goal, timed: lift.timed,
-            setCount: lift.sets.count
+            setCount: lift.sets.count, allSets: selection.allSets
           ) { target, all in
             var sets = lift.sets
             for i in sets.indices where all || sets[i].id == item.id {
@@ -480,7 +508,9 @@ struct WorkoutEditor: View {
       let name = workout.name
       let revision = store.revision
       let needRoutine = loadedRoutineRevision != revision || loadedRoutineName != name
-      let resetLifts = loadedLiftRevision != revision
+      let gym = (live ? workout.gym : store.gyms.current)?.id
+      let separate = Set(workout.exercises.filter { $0.separateHistory == true }.map(\.historyKey))
+      let resetLifts = loadedLiftRevision != revision || separate != loadedSeparate
       let keys = Set(workout.exercises.map(\.historyKey))
       let missing = resetLifts ? keys : keys.subtracting(queriedKeys)
       if needRoutine && name.isEmpty {
@@ -507,7 +537,7 @@ struct WorkoutEditor: View {
       if fetchRoutine && !missing.isEmpty {
         guard
           let (routineResult, liftsResult) = try? await store.read({
-            try $0.previous(routine: name, lifts: missing)
+            try $0.previous(routine: name, lifts: missing, gym: gym, separate: separate)
           }), !Task.isCancelled
         else { return }
         lastWorkout = routineResult
@@ -525,11 +555,12 @@ struct WorkoutEditor: View {
       } else {
         guard
           let liftsResult = try? await store.read({
-            try $0.previous(routine: "", lifts: missing).1
+            try $0.previous(routine: "", lifts: missing, gym: gym, separate: separate).1
           }), !Task.isCancelled
         else { return }
         fetchedLifts = liftsResult
       }
+      loadedSeparate = separate
       if let fetched = fetchedLifts {
         let scale = store.scale
         let unit = store.unit
@@ -566,7 +597,7 @@ struct WorkoutEditor: View {
 
   private func exerciseSection(_ index: Int, _ exercise: Exercise) -> some View {
     ExerciseSection(
-      snapshot: exercise, index: index, exercise: $workout.exercises[index], live: live, editing: $editing,
+      snapshot: exercise, gym: workout.gym, index: index, exercise: $workout.exercises[index], live: live, editing: $editing,
       previous: priorLabels[exercise.historyKey] ?? [],
       editingTarget: $editingTarget,
       revert: {
@@ -640,7 +671,11 @@ struct WorkoutEditor: View {
 
 struct ExerciseSection: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.dismiss) private var dismiss
   let snapshot: Exercise
+  let gym: Gym?
+  @AppStorage("exerciseRest") private var exerciseRest = false
+  @AppStorage("progressionHints") private var progression = false
   let index: Int
 
   @Environment(Store.self) private var store
@@ -649,20 +684,75 @@ struct ExerciseSection: View {
   let live: Bool
   var editing: FocusState<WorkoutField?>.Binding
   let previous: [String]
-  @Binding var editingTarget: Entry?
+  @Binding var editingTarget: TargetSelection?
   let revert: () -> Void
   let editIcon: () -> Void
   let editName: () -> Void
   let remove: () -> Void
   @AppStorage("haptics") private var haptics = true
+  private struct ProgressionQuery: Equatable {
+    let key: String
+    let targets: [RepTarget]
+    let gym: UUID?
+    let revision: Int
+  }
+
+  @State private var suggestion: ProgressionQuery?
+  private var progressionQuery: ProgressionQuery? {
+    guard live, progression, !timed, !snapshot.sets.isEmpty,
+      snapshot.sets.allSatisfy({ $0.goal.isRange }) else { return nil }
+    return ProgressionQuery(key: snapshot.historyKey, targets: snapshot.sets.map(\.goal),
+      gym: gym?.id, revision: store.revision)
+  }
+
   private var timed: Bool { snapshot.timed }
   private var large: Bool { typeSize >= .xxLarge }
 
   var body: some View {
     if live {
-      sets
+      let query = progressionQuery
+      sets.task(id: query) {
+        suggestion = nil
+        guard let query else { return }
+        let exercise = snapshot
+        let ready = try? await store.read { try $0.suggestsIncrease(for: exercise, gym: query.gym) }
+        if !Task.isCancelled && ready == true { suggestion = query }
+      }
     } else {
-      List { sets }
+      List {
+        sets
+        if exerciseRest {
+          Section {
+            Picker("Rest Timer", selection: $exercise.restSeconds) {
+              Text(store.rest == 0 ? "Default (Off)" : "Default (\(store.rest)s)").tag(nil as Int?)
+              Text("Off").tag(Optional(0))
+              ForEach(restDurations, id: \.self) { Text("\($0) seconds").tag(Optional($0)) }
+            }.accessibilityIdentifier("ExerciseRestTimer")
+          }
+        }
+        if store.gyms.current != nil {
+          Section("Available At") {
+            ForEach(store.gyms.locations) { gym in
+              Toggle(gym.name, isOn: Binding(
+                get: { exercise.excludedGyms?.contains(gym.id) != true },
+                set: { enabled in
+                  var excluded = exercise.excludedGyms ?? []
+                  if enabled { excluded.remove(gym.id) } else { excluded.insert(gym.id) }
+                  exercise.excludedGyms = excluded.isEmpty ? nil : excluded
+                }
+              ))
+            }
+          }
+          Section {
+            Toggle("Separate Weight History", isOn: Binding(
+              get: { exercise.separateHistory == true },
+              set: { exercise.separateHistory = $0 ? true : nil }
+            ))
+          } footer: {
+            Text("Show previous sets from the selected gym only. Progress still includes all gyms.")
+          }
+        }
+      }
         .navigationTitle(snapshot.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -712,7 +802,8 @@ struct ExerciseSection: View {
               if exercise.isComplete {
                 TimerControl.shared.stop()
               } else {
-                TimerControl.shared.start(store.rest, name: exercise.name)
+                TimerControl.shared.start(
+                  exercise.restDuration(default: store.rest, overrides: exerciseRest), name: exercise.name)
               }
             },
             allDone: { exercise.isComplete }
@@ -720,10 +811,10 @@ struct ExerciseSection: View {
         } else {
           RoutineSetRow(index: offset + 1, entry: $exercise.sets[offset], timed: timed, prior: prior) {
             editing.wrappedValue = nil
-            editingTarget = item
+            editingTarget = TargetSelection(entry: item, allSets: false)
           }
         }
-        if (item.done || !live) && !item.isValid {
+        if (item.done || !live) && !item.isValid && (live || !item.goal.isFailure) {
           Text("Set \(offset + 1) needs a nonnegative weight and at least one rep or second.")
             .font(.footnote).foregroundStyle(.red)
         }
@@ -752,13 +843,18 @@ struct ExerciseSection: View {
             Text(snapshot.name).font(.headline).foregroundStyle(Color.primary).fixedSize(
               horizontal: false, vertical: true)
             if let common {
-              Text(common.label + (timed ? " sec" : " reps")).font(.subheadline.weight(.medium))
+              Text(common.description(timed: timed)).font(.subheadline.weight(.medium))
                 .foregroundStyle(Color.secondary)
             }
           }
           Spacer()
           options
         }.textCase(nil)
+      }
+    } footer: {
+      if let suggestion, suggestion == progressionQuery, !snapshot.isComplete {
+        Text("Try a heavier weight. You reached the top of each rep range twice in a row.")
+          .font(.footnote).foregroundStyle(Color(uiColor: .secondaryLabel))
       }
     }.listSectionSeparator(.hidden, edges: .bottom)
   }
@@ -780,15 +876,24 @@ struct ExerciseSection: View {
       if let first = snapshot.sets.first {
         Button("Edit Targets", systemImage: "target") {
           editing.wrappedValue = nil
-          editingTarget = first
+          editingTarget = TargetSelection(entry: first, allSets: true)
+        }
+      }
+      if !live {
+        Button("Pause Exercise", systemImage: "pause.fill") {
+          exercise.paused = true
+          dismiss()
         }
       }
       Divider()
       Button("Remove Exercise", systemImage: "trash", role: .destructive, action: remove)
     } label: {
-      Image(systemName: "ellipsis.circle").font(.title3).frame(width: 44, height: 44)
+      Image(systemName: live ? "ellipsis.circle" : "ellipsis").font(.title3)
+        .foregroundStyle(Color.ember).frame(width: 44, height: 44)
         .contentShape(Rectangle())
-    }.accessibilityLabel("Options for \(snapshot.name)")
+    }
+    .tint(.primary)
+    .accessibilityLabel("Options for \(snapshot.name)")
   }
 }
 
@@ -802,7 +907,7 @@ private struct RoutineSetRow: View {
 
   var body: some View {
     let goal = entry.goal
-    let target = goal.label + (timed ? " sec" : " reps")
+    let target = goal.description(timed: timed)
     let layout = typeSize.isAccessibilitySize
       ? AnyLayout(VStackLayout(alignment: .leading))
       : AnyLayout(HStackLayout())
@@ -826,20 +931,22 @@ private struct RoutineSetRow: View {
       .buttonStyle(.plain)
       .accessibilityLabel("Set \(index) target")
       .accessibilityValue(prior.map { "\(target), previous \($0)" } ?? target)
-      .accessibilityHint("Choose a fixed target or a range")
-      Stepper(
-        "Set \(index) target",
-        value: Binding(
-          get: { entry.goal.lower },
-          set: { lower in
-            let width = entry.goal.upper - entry.goal.lower
-            entry.target = RepTarget(lower: lower, upper: lower + width)
-            entry.reps = lower
-          }),
-        in: 1...max(1, 9999 - (goal.upper - goal.lower))
-      )
-      .labelsHidden()
-      .accessibilityValue(target)
+      .accessibilityHint(timed ? "Choose a fixed target or a range" : "Choose fixed reps, a range, or failure")
+      if !goal.isFailure {
+        Stepper(
+          "Set \(index) target",
+          value: Binding(
+            get: { entry.goal.lower },
+            set: { lower in
+              let width = entry.goal.upper - entry.goal.lower
+              entry.target = RepTarget(lower: lower, upper: lower + width)
+              entry.reps = lower
+            }),
+          in: 1...max(1, 9999 - (goal.upper - goal.lower))
+        )
+        .labelsHidden()
+        .accessibilityValue(target)
+      }
     }
     .listRowInsets(.vertical, prior == nil ? 4 : 8)
   }
@@ -887,7 +994,7 @@ struct ExerciseSetRow: View, Equatable {
         Text("Set \(index)").font(.headline)
         if let prior { Text("Previous  \(prior)").foregroundStyle(.secondary) }
         if showTargetBadge {
-          Text("Target  \(item.goal.label) " + (timed ? "sec" : "reps"))
+          Text("Target  " + item.goal.description(timed: timed))
         }
       } else {
         HStack(spacing: 4) {
@@ -1145,17 +1252,23 @@ private struct TargetEditor: View {
   @State private var applyToAll = false
   @State private var lower: String
   @State private var upper: String
-  @State private var range: Bool
+  private enum Mode { case fixed, range, failure }
+  @State private var mode: Mode
+  private var range: Bool { mode == .range }
   @State private var limit: Int
   @FocusState private var focused: String?
   let timed: Bool
   let setCount: Int
   let apply: (RepTarget, Bool) -> Void
 
-  init(goal: RepTarget, timed: Bool, setCount: Int, apply: @escaping (RepTarget, Bool) -> Void) {
-    _lower = State(initialValue: String(goal.lower))
+  init(
+    goal: RepTarget, timed: Bool, setCount: Int, allSets: Bool,
+    apply: @escaping (RepTarget, Bool) -> Void
+  ) {
+    _applyToAll = State(initialValue: allSets)
+    _lower = State(initialValue: String(goal.isFailure ? 8 : goal.lower))
     _upper = State(initialValue: goal.isRange ? String(goal.upper) : "")
-    _range = State(initialValue: goal.isRange)
+    _mode = State(initialValue: goal.isFailure && !timed ? .failure : goal.isRange ? .range : .fixed)
     _limit = State(initialValue: max(timed ? 120 : 20, min(9999, goal.upper)))
     self.timed = timed
     self.setCount = setCount
@@ -1163,6 +1276,7 @@ private struct TargetEditor: View {
   }
 
   private var target: RepTarget? {
+    if mode == .failure { return .failure }
     guard let minimum = Int(lower), let maximum = Int(range ? upper : lower) else { return nil }
     let value = RepTarget(lower: minimum, upper: maximum)
     return value.isValid && value.isRange == range ? value : nil
@@ -1184,14 +1298,26 @@ private struct TargetEditor: View {
     dismiss()
   }
 
-  private func valueField(_ title: String, text: Binding<String>, alignment: TextAlignment) -> some View {
+  @ScaledMetric(relativeTo: .title2) private var valueWidth: CGFloat = 60
+
+  private func valueField(_ title: String, text: Binding<String>) -> some View {
     TextField("–", text: text)
       .accessibilityLabel(title)
       .keyboardType(.numberPad)
       .focused($focused, equals: title)
-      .multilineTextAlignment(alignment)
+      .multilineTextAlignment(.center)
       .foregroundStyle(.tint)
-      .frame(maxWidth: 124, minHeight: 44)
+      .padding(.horizontal, 6)
+      .frame(width: min(valueWidth, 84) * (text.wrappedValue.count > 3 ? 1.25 : 1))
+      .frame(minHeight: 36)
+      .background(Color(uiColor: .tertiarySystemGroupedBackground), in: .rect(cornerRadius: 9))
+      .overlay {
+        RoundedRectangle(cornerRadius: 9)
+          .strokeBorder(focused == title ? Color.ember : Color.clear)
+          .allowsHitTesting(false)
+      }
+      .frame(minHeight: 48)
+      .padding(.horizontal, 4)
       .contentShape(Rectangle())
       .onTapGesture { focused = title }
       .onChange(of: text.wrappedValue) { _, input in
@@ -1203,14 +1329,13 @@ private struct TargetEditor: View {
 
   private var readout: some View {
     HStack(spacing: 5) {
-      valueField(range ? "Minimum" : (timed ? "Seconds" : "Reps"), text: $lower,
-        alignment: range ? .trailing : .center)
+      valueField(range ? "Minimum" : (timed ? "Seconds" : "Reps"), text: $lower)
       if range {
         Text("–").foregroundStyle(.secondary).accessibilityHidden(true)
-        valueField("Maximum", text: $upper, alignment: .leading)
+        valueField("Maximum", text: $upper)
       }
     }
-    .font(.system(.largeTitle, design: .rounded, weight: .semibold))
+    .font(.system(.title2, design: .rounded, weight: .semibold))
     .dynamicTypeSize(...DynamicTypeSize.xxLarge)
     .frame(maxWidth: .infinity)
   }
@@ -1238,55 +1363,62 @@ private struct TargetEditor: View {
     NavigationStack {
       ScrollView {
         VStack(spacing: 18) {
-          Picker("Target type", selection: $range) {
-            Text("Fixed").tag(false)
-            Text("Range").tag(true)
+          Picker("Target type", selection: $mode) {
+            Text("Fixed").tag(Mode.fixed)
+            Text("Range").tag(Mode.range)
+            if !timed { Text("Failure").tag(Mode.failure) }
           }.pickerStyle(.segmented)
-          .onChange(of: range) { _, enabled in
+          .onChange(of: mode) { _, mode in
             focused = nil
-            if enabled, upper.isEmpty, let minimum = Int(lower), (1...9999).contains(minimum) {
+            if mode == .range, upper.isEmpty, let minimum = Int(lower), (1...9999).contains(minimum) {
               lower = String(min(9998, minimum))
               upper = String(min(9999, minimum + (timed ? 15 : 4)))
             }
           }
-          VStack(spacing: 4) {
-            readout
-            if let target {
-              slider(for: target)
-              HStack {
-                Text("1")
-                Spacer()
-                Text(String(max(limit, target.upper)))
+          if mode == .failure {
+            Text("Log the reps you complete. There’s no preset rep count.")
+              .foregroundStyle(.secondary).multilineTextAlignment(.center)
+              .padding(.vertical)
+          } else {
+            VStack(spacing: 4) {
+              readout
+              if let target {
+                slider(for: target)
+                HStack {
+                  Text("1")
+                  Spacer()
+                  Text(String(max(limit, target.upper)))
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
+                .accessibilityHidden(true)
+              } else {
+                Text(range ? "Enter 1 to 9999 with a maximum above the minimum." : "Enter a value from 1 to 9999.")
+                  .font(.footnote).foregroundStyle(.secondary)
+                  .multilineTextAlignment(.center).frame(minHeight: 64)
               }
-              .font(.caption)
-              .foregroundStyle(.secondary)
-              .padding(.horizontal, 14)
-              .accessibilityHidden(true)
-            } else {
-              Text(range ? "Enter 1 to 9999 with a maximum above the minimum." : "Enter a value from 1 to 9999.")
-                .font(.footnote).foregroundStyle(.secondary)
-                .multilineTextAlignment(.center).frame(minHeight: 64)
             }
-          }
-          .onChange(of: target) { _, value in
-            if let value { limit = max(limit, value.upper) }
-          }
-          let columns = typeSize.isAccessibilitySize ? 1 : (typeSize >= .xxLarge ? 2 : 4)
-          LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: columns)) {
-            ForEach(presets, id: \.label) { preset in
-              Button {
-                focused = nil
-                limit = timed ? 120 : 20
-                lower = String(preset.lower)
-                upper = range ? String(preset.upper) : ""
-                MoveHaptics.selection()
-              } label: {
-                Text(preset.label).font(.subheadline.weight(.medium))
-                  .frame(maxWidth: .infinity, minHeight: 44)
-                  .foregroundStyle(target == preset ? Color.ember : Color.primary)
-                  .background(target == preset ? Color.ember.opacity(0.18) : Color.secondary.opacity(0.13), in: .capsule)
-              }.buttonStyle(.plain)
-                .accessibilityAddTraits(target == preset ? .isSelected : [])
+            .onChange(of: target) { _, value in
+              if let value { limit = max(limit, value.upper) }
+            }
+            let columns = typeSize.isAccessibilitySize ? 1 : (typeSize >= .xxLarge ? 2 : 4)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: columns)) {
+              ForEach(presets, id: \.label) { preset in
+                Button {
+                  focused = nil
+                  limit = timed ? 120 : 20
+                  lower = String(preset.lower)
+                  upper = range ? String(preset.upper) : ""
+                  MoveHaptics.selection()
+                } label: {
+                  Text(preset.label).font(.subheadline.weight(.medium))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .foregroundStyle(target == preset ? Color.ember : Color.primary)
+                    .background(target == preset ? Color.ember.opacity(0.18) : Color.secondary.opacity(0.13), in: .capsule)
+                }.buttonStyle(.plain)
+                  .accessibilityAddTraits(target == preset ? .isSelected : [])
+              }
             }
           }
           if setCount > 1 {
@@ -1314,6 +1446,7 @@ private struct TargetEditor: View {
       }
     }
     .presentationDetents(typeSize >= .xxLarge ? [.large] : [.height(386), .large])
+    .presentationBackground(Color(uiColor: .systemGroupedBackground))
   }
 }
 

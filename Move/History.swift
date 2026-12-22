@@ -273,6 +273,10 @@ struct WorkoutDetail: View {
             Text(end, format: .dateTime.weekday(.wide).month().day().year().hour().minute())
               .font(.subheadline).foregroundStyle(.secondary)
           }
+          if let gym = workout.gym {
+            Label(store.gyms.locations.first { $0.id == gym.id }?.name ?? gym.name, systemImage: "building.2")
+              .font(.subheadline).foregroundStyle(.secondary)
+          }
           let duration = Duration.seconds(workout.duration).formatted(
             .time(pattern: workout.duration >= 3600 ? .hourMinuteSecond : .minuteSecond))
           let volume = (workout.volume * store.scale).formatted(.number.precision(.fractionLength(0...1)))
@@ -293,7 +297,8 @@ struct WorkoutDetail: View {
           }
         }.padding(.vertical, 6)
         if allowRepeat {
-          Button("Repeat Workout", systemImage: "arrow.clockwise") { store.start(workout) }.disabled(store.active != nil)
+          Button("Repeat Workout", systemImage: "arrow.clockwise") { store.start(workout) }
+            .disabled(store.active != nil || !workout.exercises.contains { $0.available(at: store.gyms.current) })
         }
       }
       ForEach(workout.exercises) { exercise in
@@ -735,6 +740,11 @@ struct StrengthChart: View, Equatable {
   let scale: Double
   @Binding var days: Int
   private let isTimed: Bool
+  @State private var selectedGym: UUID?
+  private var gym: UUID? {
+    guard store.gyms.enabled else { return nil }
+    return store.gyms.locations.first { $0.id == selectedGym }?.id
+  }
   @State private var userReps: Bool?
   @State private var shownReps = false
   @State private var points = [LiftPoint]()
@@ -759,6 +769,13 @@ struct StrengthChart: View, Equatable {
     let metricUnit = shownReps ? (isTimed ? "sec" : "reps") : unit
     let metricScale = shownReps ? 1.0 : scale
     VStack(spacing: 12) {
+      if store.gyms.current != nil {
+        Picker("Gym", selection: $selectedGym) {
+          Text("All Gyms").tag(nil as UUID?)
+          ForEach(store.gyms.locations) { Text($0.name).tag(Optional($0.id)) }
+        }.pickerStyle(.menu)
+        .onChange(of: gym) { selectedGym = gym }
+      }
       Picker(
         "Metric",
         selection: Binding(
@@ -813,7 +830,7 @@ struct StrengthChart: View, Equatable {
         plotVersion &+= 1
       }
     }
-    .task(id: "\(days)-\(userReps.map(String.init) ?? "auto")-\(store.revision)") {
+    .task(id: "\(days)-\(userReps.map(String.init) ?? "auto")-\(store.revision)-\(gym?.uuidString ?? "")") {
       loading = true
       let start =
         days == 0
@@ -821,9 +838,10 @@ struct StrengthChart: View, Equatable {
         : Calendar.current.date(byAdding: .day, value: -days, to: .now) ?? .distantPast
       let liftName = name
       let preferReps = userReps
+      let filter = gym
       do {
         let result = try await store.read {
-          try $0.seriesWithFallback(name: liftName, since: start, preferReps: preferReps)
+          try $0.seriesWithFallback(name: liftName, since: start, preferReps: preferReps, gym: filter)
         }
         try Task.checkCancellation()
         shownReps = result.isReps

@@ -260,7 +260,7 @@ final class HistoryExport: Sendable {
             try HistoryRecord.validate(workout)
             let end = workout.ended!
             let recordStart = buffer.count
-            if !appendEncodedWorkout(workout, end: end, into: &buffer) {
+            if workout.gym != nil || !appendEncodedWorkout(workout, end: end, into: &buffer) {
               let encoder: JSONEncoder
               if let existing = fallbackEncoder {
                 encoder = existing
