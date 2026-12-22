@@ -174,6 +174,16 @@ struct DismissKeyboardTap: UIGestureRecognizerRepresentable {
   }
 }
 
+extension View {
+  func workoutFieldHitArea(_ field: WorkoutField, editing: FocusState<WorkoutField?>.Binding) -> some View {
+    background {
+      Color.clear.contentShape(Rectangle()).onTapGesture {
+        DispatchQueue.main.async { editing.wrappedValue = field }
+      }
+    }
+  }
+}
+
 struct WorkoutEditor: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.dynamicTypeSize) private var typeSize
@@ -234,12 +244,14 @@ struct WorkoutEditor: View {
             VStack(alignment: .leading, spacing: 3) {
               TextField("Workout name", text: $workout.name, axis: .vertical).lineLimit(1...3)
                 .font(.title2.bold()).focused($editing, equals: .name)
+                .frame(minHeight: 44)
+                .workoutFieldHitArea(.name, editing: $editing)
               if !live && !workout.exercises.isEmpty {
                 Text(summary(workout)).font(.subheadline).foregroundStyle(.secondary)
               }
-            }.frame(minHeight: 44)
+            }
           }
-          .listRowInsets(.vertical, workout.exercises.isEmpty ? nil : 6)
+          .listRowInsets(.vertical, live || workout.exercises.isEmpty ? nil : 6)
           if live {
             let layout = typeSize >= .xxLarge
               ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
@@ -313,8 +325,8 @@ struct WorkoutEditor: View {
           }
         }
       }
-      .listSectionSpacing(workout.exercises.isEmpty ? .default : .custom(12))
-      .contentMargins(.top, workout.exercises.isEmpty ? nil : 8, for: .scrollContent)
+      .listSectionSpacing(live || workout.exercises.isEmpty ? .default : .custom(12))
+      .contentMargins(.top, live || workout.exercises.isEmpty ? nil : 8, for: .scrollContent)
       .navigationDestination(for: Int.self) { index in
         if workout.exercises.indices.contains(index) {
           exerciseSection(index, workout.exercises[index])
@@ -665,25 +677,6 @@ struct ExerciseSection: View {
     let common = snapshot.sharedGoal
     let numberWidth: CGFloat = common == nil ? 66 : 28
     return Section {
-      if live {
-        HStack {
-          if let icon = snapshot.icon {
-            Image(systemName: icon).font(.headline).foregroundStyle(Color.ember).accessibilityHidden(true)
-          }
-          let layout =
-            large ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
-          layout {
-            Text(snapshot.name).font(.headline).foregroundStyle(Color.primary).fixedSize(
-              horizontal: false, vertical: true)
-            if let common {
-              Text(common.label + (timed ? " sec" : " reps")).font(.subheadline.weight(.medium))
-                .foregroundStyle(Color.secondary)
-            }
-          }
-          Spacer()
-          options
-        }.listRowInsets(.vertical, 2)
-      }
       if live && !large {
         HStack(spacing: 6) {
           Text("Set").frame(width: numberWidth, alignment: .leading)
@@ -693,8 +686,6 @@ struct ExerciseSection: View {
           Text("Done").frame(width: 44)
         }.font(.subheadline.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
           .minimumScaleFactor(0.75)
-          .listRowInsets(.vertical, 4)
-          .environment(\.defaultMinListRowHeight, 0)
       }
       ForEach(snapshot.sets.enumerated(), id: \.element.id) { offset, item in
         let prior = previous.indices.contains(offset) ? previous[offset] : nil
@@ -726,7 +717,6 @@ struct ExerciseSection: View {
             },
             allDone: { exercise.isComplete }
           ).equatable()
-            .listRowInsets(.vertical, large ? 8 : 5)
         } else {
           RoutineSetRow(index: offset + 1, entry: $exercise.sets[offset], timed: timed, prior: prior) {
             editing.wrappedValue = nil
@@ -750,6 +740,26 @@ struct ExerciseSection: View {
           live ? last.unlogged() : Entry(reps: last.goal.lower, target: last.goal))
         MoveHaptics.impact()
       }.listRowSeparator(.hidden, edges: .bottom)
+    } header: {
+      if live {
+        HStack {
+          if let icon = snapshot.icon {
+            Image(systemName: icon).font(.headline).foregroundStyle(Color.ember).accessibilityHidden(true)
+          }
+          let layout =
+            large ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
+          layout {
+            Text(snapshot.name).font(.headline).foregroundStyle(Color.primary).fixedSize(
+              horizontal: false, vertical: true)
+            if let common {
+              Text(common.label + (timed ? " sec" : " reps")).font(.subheadline.weight(.medium))
+                .foregroundStyle(Color.secondary)
+            }
+          }
+          Spacer()
+          options
+        }.textCase(nil)
+      }
     }.listSectionSeparator(.hidden, edges: .bottom)
   }
 
@@ -904,6 +914,7 @@ struct ExerciseSetRow: View, Equatable {
       )
       .focused(editing, equals: .weight(item.id))
       .keyboardType(.decimalPad).frame(maxWidth: .infinity, minHeight: 44)
+      .workoutFieldHitArea(.weight(item.id), editing: editing)
       .background(Color(uiColor: .tertiarySystemGroupedBackground), in: .rect(cornerRadius: 10))
       .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.18)) }
       .accessibilityLabel("Set \(index) weight in \(unit)")
@@ -917,6 +928,7 @@ struct ExerciseSetRow: View, Equatable {
       )
       .focused(editing, equals: .amount(item.id))
       .keyboardType(.numberPad).frame(maxWidth: .infinity, minHeight: 44)
+      .workoutFieldHitArea(.amount(item.id), editing: editing)
       .background(Color(uiColor: .tertiarySystemGroupedBackground), in: .rect(cornerRadius: 10))
       .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.18)) }
       .accessibilityLabel(timed ? "Set \(index) seconds" : "Set \(index) repetitions")

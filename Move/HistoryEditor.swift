@@ -181,6 +181,7 @@ private struct HistorySetRow: View, Equatable {
         .accessibilityLabel("Set \(setIndex + 1) weight in \(unit)")
         .multilineTextAlignment(.trailing).monospacedDigit()
         .padding(.horizontal, 10).frame(minWidth: 70, maxWidth: 100, minHeight: 44)
+        .workoutFieldHitArea(.weight(snapshot.id), editing: editing)
         .background(.quaternary.opacity(0.55), in: .rect(cornerRadius: 10))
     }
     HStack {
@@ -197,6 +198,7 @@ private struct HistorySetRow: View, Equatable {
         .accessibilityLabel(timed ? "Set \(setIndex + 1) seconds" : "Set \(setIndex + 1) repetitions")
         .multilineTextAlignment(.trailing).monospacedDigit()
         .padding(.horizontal, 10).frame(minWidth: 70, maxWidth: 100, minHeight: 44)
+        .workoutFieldHitArea(.amount(snapshot.id), editing: editing)
         .background(.quaternary.opacity(0.55), in: .rect(cornerRadius: 10))
     }
   }

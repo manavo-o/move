@@ -80,6 +80,29 @@ final class Flow: XCTestCase {
     XCTAssertTrue(app.buttons["Start Workout"].waitForExistence(timeout: 5))
   }
 
+  @MainActor func testWorkoutFieldEdges() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.buttons["Start Workout"].tap()
+    let weight = app.textFields["Set 1 weight"].firstMatch
+    let reps = app.textFields["Set 1 repetitions"].firstMatch
+    XCTAssertTrue(weight.waitForExistence(timeout: 5))
+    capture("Workout set spacing")
+    weight.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+      .withOffset(CGVector(dx: 0, dy: -18)).tap()
+    app.typeText("135")
+    XCTAssertEqual(weight.value as? String, "135")
+    reps.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+      .withOffset(CGVector(dx: 0, dy: 18)).tap()
+    app.typeText("9")
+    XCTAssertEqual(reps.value as? String, "9")
+    XCTAssertEqual(weight.value as? String, "135")
+    app.staticTexts["Reps"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Done"].firstMatch.waitForNonExistence(timeout: 3))
+  }
+
   @MainActor func testLogWorkout() {
     continueAfterFailure = false
     let app = XCUIApplication()
