@@ -442,6 +442,7 @@ struct WorkoutEditor: View {
           }
           if live { lift.sets = lift.sets.map { $0.unlogged() } }
           workout.exercises.append(lift)
+          MoveHaptics.impact()
         }
       }
     }
@@ -747,6 +748,7 @@ struct ExerciseSection: View {
         let last = exercise.sets.last ?? Entry()
         exercise.sets.append(
           live ? last.unlogged() : Entry(reps: last.goal.lower, target: last.goal))
+        MoveHaptics.impact()
       }.listRowSeparator(.hidden, edges: .bottom)
     }.listSectionSeparator(.hidden, edges: .bottom)
   }
@@ -799,7 +801,10 @@ private struct RoutineSetRow: View {
         VStack(alignment: .leading, spacing: 4) {
           HStack(spacing: 12) {
             Text("Set \(index)")
-            Text(target).foregroundStyle(.tint)
+            HStack(spacing: 4) {
+              Text(target)
+              Image(systemName: "chevron.down").font(.caption2.bold())
+            }.foregroundStyle(.tint)
           }.monospacedDigit()
           if let prior {
             Text("Previous \(prior)").font(.subheadline).foregroundStyle(.secondary)
@@ -934,7 +939,8 @@ struct ExerciseSetRow: View, Equatable {
       }.buttonStyle(.plain)
         .disabled(!item.canComplete && !item.done)
         .sensoryFeedback(trigger: item.done) { _, completed in
-          guard haptics, completed else { return nil }
+          guard haptics else { return nil }
+          if !completed { return .selection }
           return allDone() ? .impact(weight: .medium) : .impact(weight: .light)
         }
         .accessibilityLabel(item.done ? "Undo set \(index)" : "Complete set \(index)")
@@ -974,7 +980,10 @@ struct RestBar: View {
             }
             if !stacked { Spacer(minLength: 0) }
             HStack(spacing: 8) {
-              Button(action: control.togglePause) {
+              Button {
+                control.togglePause()
+                MoveHaptics.selection()
+              } label: {
                 Label(paused ? "Resume timer" : "Pause timer", systemImage: paused ? "play.fill" : "pause.fill")
                   .labelStyle(.iconOnly).contentTransition(.symbolEffect(.replace))
                   .animation(reduceMotion ? nil : .snappy, value: paused)
@@ -983,11 +992,17 @@ struct RestBar: View {
                   .background((paused ? Color.green : Color.ember).opacity(0.16), in: .circle)
               }.foregroundStyle(paused ? Color.green : Color.ember)
               if !paused {
-                Button("+30s") { Task { await control.extend() } }
+                Button("+30s") {
+                  MoveHaptics.impact()
+                  Task { await control.extend() }
+                }
                   .dynamicTypeSize(...DynamicTypeSize.accessibility2)
                   .lineLimit(1).minimumScaleFactor(0.65).frame(minWidth: 48, minHeight: 44)
               }
-              Button(action: control.stop) {
+              Button {
+                control.stop()
+                MoveHaptics.selection()
+              } label: {
                 Label("Skip", systemImage: "xmark").labelStyle(.iconOnly)
                   .dynamicTypeSize(...DynamicTypeSize.accessibility2)
                   .frame(width: diameter, height: diameter).background(.quaternary, in: .circle)
@@ -1041,64 +1056,252 @@ struct ActiveEditor: View {
   }
 }
 
+private struct TargetRangeSlider: View {
+  let target: RepTarget
+  let limit: Int
+  let update: (RepTarget) -> Void
+  @Environment(\.layoutDirection) private var direction
+  @GestureState private var draggingUpper: Bool?
+
+  private func adjust(upper: Bool, to value: Int) {
+    var next = target
+    if upper {
+      next.upper = min(limit, max(target.lower + 1, value))
+    } else {
+      next.lower = max(1, min(target.upper - 1, value))
+    }
+    if next != target {
+      update(next)
+      MoveHaptics.selection()
+    }
+  }
+
+  private func thumb(upper: Bool) -> some View {
+    let value = upper ? target.upper : target.lower
+    return Circle().fill(.white)
+      .frame(width: 28, height: 28)
+      .shadow(color: .black.opacity(0.25), radius: 3, y: 2)
+      .scaleEffect(draggingUpper == upper ? 1.1 : 1)
+      .frame(width: 44, height: 44)
+      .accessibilityElement()
+      .accessibilityLabel(upper ? "Maximum" : "Minimum")
+      .accessibilityIdentifier(upper ? "rangeMaximum" : "rangeMinimum")
+      .accessibilityValue(String(value))
+      .accessibilityAdjustableAction { change in
+        adjust(upper: upper, to: value + (change == .increment ? 1 : -1))
+      }
+  }
+
+  var body: some View {
+    GeometryReader { proxy in
+      let width = proxy.size.width
+      let step = max(1, width - 76) / CGFloat(limit - 2)
+      let low = 22 + CGFloat(target.lower - 1) * step
+      let high = 54 + CGFloat(target.upper - 2) * step
+      ZStack(alignment: .leading) {
+        Capsule().fill(.quaternary).frame(height: 6).padding(.horizontal, 18)
+        Capsule().fill(.tint).frame(width: high - low, height: 6)
+          .padding(.leading, low)
+        thumb(upper: false).padding(.leading, low - 22)
+        thumb(upper: true).padding(.leading, high - 22)
+      }
+      .frame(width: width, height: 44, alignment: .leading)
+      .contentShape(Rectangle())
+      .gesture(
+        DragGesture(minimumDistance: 0)
+          .updating($draggingUpper) { drag, handle, _ in
+            if handle == nil {
+              let start = direction == .rightToLeft ? width - drag.startLocation.x : drag.startLocation.x
+              handle = start > (low + high) / 2
+            }
+          }
+          .onChanged { drag in
+            let x = direction == .rightToLeft ? width - drag.location.x : drag.location.x
+            let upper = draggingUpper ?? (x > (low + high) / 2)
+            let value = Int(((x - (upper ? 54 : 22)) / step).rounded()) + (upper ? 2 : 1)
+            adjust(upper: upper, to: value)
+          }
+      )
+    }
+    .frame(height: 44)
+  }
+}
+
 private struct TargetEditor: View {
   @Environment(\.dismiss) private var dismiss
-  @State var goal: RepTarget
+  @Environment(\.dynamicTypeSize) private var typeSize
+  @State private var applyToAll = false
+  @State private var lower: String
+  @State private var upper: String
+  @State private var range: Bool
+  @State private var limit: Int
+  @FocusState private var focused: String?
   let timed: Bool
   let setCount: Int
   let apply: (RepTarget, Bool) -> Void
-  @State private var range = false
+
+  init(goal: RepTarget, timed: Bool, setCount: Int, apply: @escaping (RepTarget, Bool) -> Void) {
+    _lower = State(initialValue: String(goal.lower))
+    _upper = State(initialValue: goal.isRange ? String(goal.upper) : "")
+    _range = State(initialValue: goal.isRange)
+    _limit = State(initialValue: max(timed ? 120 : 20, min(9999, goal.upper)))
+    self.timed = timed
+    self.setCount = setCount
+    self.apply = apply
+  }
+
+  private var target: RepTarget? {
+    guard let minimum = Int(lower), let maximum = Int(range ? upper : lower) else { return nil }
+    let value = RepTarget(lower: minimum, upper: maximum)
+    return value.isValid && value.isRange == range ? value : nil
+  }
+
+  private var presets: [RepTarget] {
+    if range {
+      let pairs = timed ? [(15, 30), (30, 45), (45, 60), (60, 90)]
+        : [(5, 8), (6, 10), (8, 12), (10, 15)]
+      return pairs.map { RepTarget(lower: $0.0, upper: $0.1) }
+    }
+    return (timed ? [15, 30, 45, 60] : [5, 8, 10, 12]).map { RepTarget(lower: $0, upper: $0) }
+  }
 
   private func commit(toAll: Bool) {
-    apply(RepTarget(lower: goal.lower, upper: range ? goal.upper : goal.lower), toAll)
+    guard let target else { return }
+    apply(target, toAll)
+    MoveHaptics.impact()
     dismiss()
+  }
+
+  private func valueField(_ title: String, text: Binding<String>, alignment: TextAlignment) -> some View {
+    TextField("–", text: text)
+      .accessibilityLabel(title)
+      .keyboardType(.numberPad)
+      .focused($focused, equals: title)
+      .multilineTextAlignment(alignment)
+      .foregroundStyle(.tint)
+      .frame(maxWidth: 124, minHeight: 44)
+      .contentShape(Rectangle())
+      .onTapGesture { focused = title }
+      .onChange(of: text.wrappedValue) { _, input in
+        guard input.unicodeScalars.allSatisfy(CharacterSet.decimalDigits.contains) else { return }
+        let digits = input.compactMap(\.wholeNumberValue).map(String.init).joined()
+        if digits != input { text.wrappedValue = digits }
+      }
+  }
+
+  private var readout: some View {
+    HStack(spacing: 5) {
+      valueField(range ? "Minimum" : (timed ? "Seconds" : "Reps"), text: $lower,
+        alignment: range ? .trailing : .center)
+      if range {
+        Text("–").foregroundStyle(.secondary).accessibilityHidden(true)
+        valueField("Maximum", text: $upper, alignment: .leading)
+      }
+    }
+    .font(.system(.largeTitle, design: .rounded, weight: .semibold))
+    .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+    .frame(maxWidth: .infinity)
+  }
+
+  @ViewBuilder private func slider(for value: RepTarget) -> some View {
+    let ceiling = max(limit, value.upper)
+    if range {
+      TargetRangeSlider(target: value, limit: ceiling) { next in
+        focused = nil
+        lower = String(next.lower)
+        upper = String(next.upper)
+      }
+    } else {
+      Slider(
+        value: Binding(
+          get: { Double(value.lower) },
+          set: { focused = nil; lower = String(Int($0.rounded())) }),
+        in: 1...Double(ceiling), step: 1
+      ) { Text(timed ? "Seconds" : "Reps") }
+      .accessibilityValue(String(value.lower))
+    }
   }
 
   var body: some View {
     NavigationStack {
-      Form {
-        Picker("Target type", selection: $range) {
-          Text("Fixed").tag(false)
-          Text("Range").tag(true)
-        }.pickerStyle(.segmented)
-        Section {
-          Stepper(value: $goal.lower, in: 1...(range ? 9998 : 9999)) {
-            LabeledContent(range ? "Minimum" : (timed ? "Seconds" : "Reps"), value: "\(goal.lower)")
-          }.onChange(of: goal.lower) { _, value in
-            if range && value >= goal.upper { goal.upper = value + 1 }
-          }
-          if range {
-            Stepper(value: $goal.upper, in: min(9999, goal.lower + 1)...9999) {
-              LabeledContent("Maximum", value: "\(goal.upper)")
+      ScrollView {
+        VStack(spacing: 18) {
+          Picker("Target type", selection: $range) {
+            Text("Fixed").tag(false)
+            Text("Range").tag(true)
+          }.pickerStyle(.segmented)
+          .onChange(of: range) { _, enabled in
+            focused = nil
+            if enabled, upper.isEmpty, let minimum = Int(lower), (1...9999).contains(minimum) {
+              lower = String(min(9998, minimum))
+              upper = String(min(9999, minimum + (timed ? 15 : 4)))
             }
           }
-        }
-        if setCount > 1 {
-          Section {
-            Button("Apply All", systemImage: "checkmark.circle") { commit(toAll: true) }
-          } footer: {
-            Text("Use this target for all \(setCount) sets of this exercise.")
+          VStack(spacing: 4) {
+            readout
+            if let target {
+              slider(for: target)
+              HStack {
+                Text("1")
+                Spacer()
+                Text(String(max(limit, target.upper)))
+              }
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 14)
+              .accessibilityHidden(true)
+            } else {
+              Text(range ? "Enter 1 to 9999 with a maximum above the minimum." : "Enter a value from 1 to 9999.")
+                .font(.footnote).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center).frame(minHeight: 64)
+            }
+          }
+          .onChange(of: target) { _, value in
+            if let value { limit = max(limit, value.upper) }
+          }
+          let columns = typeSize.isAccessibilitySize ? 1 : (typeSize >= .xxLarge ? 2 : 4)
+          LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: columns)) {
+            ForEach(presets, id: \.label) { preset in
+              Button {
+                focused = nil
+                limit = timed ? 120 : 20
+                lower = String(preset.lower)
+                upper = range ? String(preset.upper) : ""
+                MoveHaptics.selection()
+              } label: {
+                Text(preset.label).font(.subheadline.weight(.medium))
+                  .frame(maxWidth: .infinity, minHeight: 44)
+                  .foregroundStyle(target == preset ? Color.ember : Color.primary)
+                  .background(target == preset ? Color.ember.opacity(0.18) : Color.secondary.opacity(0.13), in: .capsule)
+              }.buttonStyle(.plain)
+                .accessibilityAddTraits(target == preset ? .isSelected : [])
+            }
+          }
+          if setCount > 1 {
+            Toggle("Apply to all \(setCount) sets", isOn: $applyToAll)
+              .accessibilityIdentifier("Apply All")
+              .frame(minHeight: 44)
           }
         }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 16)
       }
+      .scrollBounceBehavior(.basedOnSize)
+      .scrollDismissesKeyboard(.interactively)
       .monospacedDigit()
       .navigationTitle(timed ? "Time Target" : "Rep Target")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {
-        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.tint(.primary) }
         ToolbarItem(placement: .confirmationAction) {
-          Button("Apply") { commit(toAll: false) }
+          Button("Apply") { commit(toAll: applyToAll) }
+            .buttonStyle(.glassProminent)
+            .disabled(target == nil)
         }
+        ToolbarItem(placement: .keyboard) { Button("Done") { focused = nil } }
       }
     }
-    .presentationDetents([.medium, .large])
-    .onAppear { range = goal.isRange }
-    .onChange(of: range) { _, enabled in
-      if enabled {
-        goal.lower = min(9998, goal.lower)
-        if goal.upper <= goal.lower { goal.upper = min(9999, goal.lower + (timed ? 15 : 4)) }
-      }
-    }
+    .presentationDetents(typeSize >= .xxLarge ? [.large] : [.height(386), .large])
   }
 }
 

@@ -641,6 +641,9 @@ private struct StrengthScrubOverlay: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Chart selection")
+        .onChange(of: selection == nil ? nil : current?.date) { _, date in
+          if date != nil { MoveHaptics.selection() }
+        }
         .accessibilityValue(accessibilitySummary(for: current))
         .accessibilityAdjustableAction { direction in
           guard !points.isEmpty else { return }

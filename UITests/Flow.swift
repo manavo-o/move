@@ -358,6 +358,44 @@ extension Flow {
 }
 
 extension Flow {
+  @MainActor func testTargetPresetsAndCustomBounds() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.staticTexts["Upper Body"].firstMatch.tap()
+    app.buttons["Exercise Bench Press"].firstMatch.tap()
+    let first = app.buttons["Set 1 target"].firstMatch
+    first.tap()
+    app.buttons["Range"].tap()
+    capture("Range slider")
+    let handle = app.descendants(matching: .any)["rangeMinimum"].firstMatch
+    let origin = handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+    origin.press(forDuration: 0.1, thenDragTo: origin.withOffset(CGVector(dx: -45, dy: 0)))
+    XCTAssertNotEqual(app.textFields["Minimum"].value as? String, "8")
+    XCTAssertEqual(app.textFields["Maximum"].value as? String, "12")
+    app.buttons["5–8"].tap()
+    app.switches["Apply All"].tap()
+    app.buttons["Apply"].tap()
+    XCTAssertEqual(app.buttons["Set 2 target"].firstMatch.value as? String, "5–8 reps")
+    first.tap()
+    let minimum = app.textFields["Minimum"]
+    minimum.tap()
+    minimum.typeText("11")
+    XCTAssertFalse(app.buttons["Apply"].isEnabled)
+    let maximum = app.textFields["Maximum"]
+    maximum.tap()
+    maximum.typeText("14")
+    app.buttons["Apply"].tap()
+    XCTAssertEqual(first.value as? String, "11–14 reps")
+    first.tap()
+    app.buttons["Fixed"].tap()
+    app.buttons["10"].tap()
+    app.buttons["Apply"].tap()
+    XCTAssertEqual(first.value as? String, "10 reps")
+    XCTAssertEqual(app.buttons["Set 2 target"].firstMatch.value as? String, "5–8 reps")
+  }
+
   @MainActor func testIndividualRangeAndApplyAll() {
     continueAfterFailure = false
     let app = XCUIApplication()
@@ -379,7 +417,8 @@ extension Flow {
     XCTAssertTrue(app.staticTexts["8, 9–13, 8 reps"].firstMatch.waitForExistence(timeout: 4))
     bench.tap()
     second.tap()
-    app.buttons["Apply All"].tap()
+    app.switches["Apply All"].tap()
+    app.buttons["Apply"].tap()
     XCTAssertEqual(first.value as? String, "9–13 reps")
     app.navigationBars.buttons.firstMatch.tap()
     app.buttons["Save"].tap()
@@ -405,7 +444,8 @@ extension Flow {
     target.tap()
     app.buttons["Range"].tap()
     capture("Range editor")
-    app.buttons["Apply All"].tap()
+    app.switches["Apply All"].tap()
+    app.buttons["Apply"].tap()
     XCTAssertEqual(app.buttons["Set 3 target"].firstMatch.value as? String, "8–12 reps")
     app.navigationBars.buttons.firstMatch.tap()
     XCTAssertTrue(app.staticTexts["3 × 8–12 reps"].firstMatch.waitForExistence(timeout: 5))

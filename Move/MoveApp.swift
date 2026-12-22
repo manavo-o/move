@@ -143,7 +143,7 @@ private struct JournalView: View {
     } message: {
       Text(store.error ?? "")
     }
-    .modifier(WorkoutFeedback(finishedCount: store.finishes))
+    .modifier(WorkoutFeedback(finishedCount: store.finishes, active: store.active != nil))
     .environment(store).environment(health).tint(.ember)
     .onChange(of: scenePhase, initial: true) {
       if scenePhase == .active {
@@ -1069,7 +1069,7 @@ struct SettingsView: View {
     NavigationStack {
       Form {
         Section("Workout") {
-          Toggle("Workout Haptics", isOn: $haptics)
+          Toggle("Haptics", isOn: $haptics)
           Stepper(
             "Weekly Goal: \(store.goal) workouts", value: $model.goal, in: 1...14)
           Picker("Weight", selection: $model.pounds) {

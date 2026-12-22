@@ -95,6 +95,7 @@ struct MuscleMap: View, Equatable {
             }.scaleEffect(x: mirror ? -1 : 1)
           }
         }.frame(width: 145, height: 245)
+          .onChange(of: group) { MoveHaptics.selection() }
           .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: group)
           .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: back)
         VStack(spacing: 0) {
