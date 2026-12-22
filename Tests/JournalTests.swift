@@ -1564,3 +1564,70 @@ extension JournalTests {
     XCTAssertFalse(settled.needsActiveSplitMigration)
   }
 }
+
+extension JournalTests {
+  private func gymWorkout(_ gym: String, weight: Double, day: Double) -> Workout {
+    let start = Date(timeIntervalSinceReferenceDate: 812_345_678 + day * 86_400)
+    var press = Exercise(
+      name: "Leg Press",
+      sets: (0..<2).map { _ in
+        Entry(
+          weight: weight, reps: 12, done: true,
+          target: RepTarget(lower: 0, upper: 0, toFailure: true))
+      })
+    press.gym = gym
+    return Workout(
+      name: "Lower", exercises: [press], started: start, ended: start.addingTimeInterval(60),
+      gym: gym)
+  }
+
+  func testFailureSetsSurviveHistoryExport() throws {
+    let source = try temporaryDatabase()
+    let destination = try temporaryDatabase()
+    let workout = gymWorkout("Home", weight: 40, day: 0)
+    try source.insert(workout)
+    let export = try HistoryExport.prepare(databaseURL: source.url)
+    XCTAssertEqual(try HistoryImport.run(file: export.file, database: destination).added, 1)
+    let restored = try XCTUnwrap(destination.workout(id: workout.id.uuidString))
+    XCTAssertEqual(restored.exercises[0].sets.map(\.goal.isFailure), [true, true])
+    XCTAssertEqual(try HistoryImport.run(file: export.file, database: source).skipped, 1)
+  }
+
+  func testSeparateGymHistoryUsesOneExerciseName() throws {
+    let db = try temporaryDatabase()
+    try db.insert(gymWorkout("Home", weight: 40, day: 0))
+    try db.insert(gymWorkout("UT", weight: 90, day: 1))
+    XCTAssertEqual(try db.totals(), ["Leg Press": 4])
+    XCTAssertEqual(try db.summary().map(\.exercise), ["Leg Press"])
+    XCTAssertEqual(try db.summary().first?.sessions, 2)
+    XCTAssertEqual(try db.summary(matching: "press", after: "Leg", limit: 25).first?.bestKg, 90)
+    XCTAssertTrue(try db.summary(after: "Leg Press").isEmpty)
+    XCTAssertEqual(try db.series(name: "Leg Press", since: .distantPast, reps: false).count, 2)
+    let home = try db.seriesWithFallback(
+      name: "Leg Press", since: .distantPast, preferReps: false, gym: "Home", combineGyms: true)
+    XCTAssertEqual(home.points.count, 1)
+  }
+
+  func testPlannedExercisesFollowGymAndPause() {
+    var routine = Workout.routine("Lower", ["Leg Press", "Crunch", "Pull Up"])
+    routine.exercises[0].availableGyms = ["UT"]
+    routine.exercises[1].separateGymHistory = true
+    routine.exercises[2].paused = true
+    XCTAssertEqual(routine.fresh(gym: "Home").exercises.map(\.name), ["Crunch"])
+    XCTAssertEqual(routine.fresh(gym: "UT").exercises.map(\.name), ["Leg Press", "Crunch"])
+    XCTAssertEqual(routine.fresh(gym: "UT").exercises[1].movementKey, "Crunch")
+    XCTAssertNotEqual(
+      routine.fresh(gym: "UT").exercises[1].historyKey,
+      routine.fresh(gym: "Home").exercises[0].historyKey)
+  }
+
+  func testProgressionHintNeedsTwoSessionsAtTheSameGym() throws {
+    let db = try temporaryDatabase()
+    let key = gymWorkout("Home", weight: 40, day: 0).exercises[0].historyKey
+    try db.insert(gymWorkout("Home", weight: 40, day: 0))
+    try db.insert(gymWorkout("UT", weight: 40, day: 1))
+    XCTAssertFalse(try db.suggestsIncrease(for: key, gym: "Home"))
+    try db.insert(gymWorkout("Home", weight: 40, day: 2))
+    XCTAssertTrue(try db.suggestsIncrease(for: key, gym: "Home"))
+  }
+}

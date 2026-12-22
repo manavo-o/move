@@ -34,3 +34,9 @@ In **Progress**, choose an exercise and compare best weight, most reps or most s
 Enable **Save to Apple Health** in Settings to request write access. Move saves a new strength workout’s start and end times. It does not read Health data or copy the individual sets into Health. The workout in Move remains available if the Health export fails.
 
 Turning the option off clears pending exports. Deleting a workout in Move leaves its Health copy in place. Manage that copy in the Health app.
+
+## Gyms
+
+Add the places you train in **Today → Settings → Manage Gyms**. Today then shows a gym picker, and each exercise in a routine gets a switch for every gym. Starting a workout includes only the exercises available at the selected gym. Turn on **Separate weight history** for a machine that differs between gyms. Progress can show one gym or all of them.
+
+Touch and hold an exercise in a routine to pause it without deleting it. History exports keep every set but do not record which gym it came from.

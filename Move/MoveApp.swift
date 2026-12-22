@@ -482,9 +482,18 @@ struct Today: View {
   @State private var editingSchedule = false
   @State private var draft: Workout?
   @State private var importing = false
+  @State private var selectedRoutine: UUID?
+  @State private var lastRoutineAtGym: String?
+
   var fallback: Workout? {
-    let routines = store.routines
-    return routines.first { $0.name != store.latest?.name } ?? routines.first
+    let gym = store.gym ?? store.locations.first?.id
+    let routines = store.routines.filter { routine in
+      routine.exercises.contains { $0.planned(at: gym) != nil }
+    }
+    let last = gym == nil ? store.latest?.name : lastRoutineAtGym
+    guard let previous = routines.firstIndex(where: { $0.name == last })
+    else { return routines.first }
+    return routines[(previous + 1) % routines.count]
   }
 
   var body: some View {
@@ -492,7 +501,8 @@ struct Today: View {
       List {
         Section {
           let next = store.scheduledWorkout(from: todayDate, sessions: workouts)
-          let featured = store.active ?? next?.workout ?? fallback
+          let chosen = store.routines.first { $0.id == selectedRoutine }
+          let featured = store.active ?? chosen ?? next?.workout ?? fallback
           let state = heroState(featured, scheduled: next?.date)
           ScheduleCard(state: state, allowsMenu: featured != nil) {
             store.start(featured ?? .routine("Workout", []))
@@ -501,11 +511,48 @@ struct Today: View {
           }
           .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }.listSectionMargins(.horizontal, 20)
+        if !store.locations.isEmpty {
+          Section {
+            Picker("Gym", selection: Binding(
+              get: { store.gym ?? store.locations.first?.id },
+              set: { store.gym = $0 }
+            )) {
+              ForEach(store.locations) { location in
+                Text(location.name).tag(Optional(location.id))
+              }
+            }
+            .disabled(store.active != nil)
+            if !store.routines.isEmpty {
+              Picker("Routine", selection: $selectedRoutine) {
+                Text("Suggested").tag(nil as UUID?)
+                ForEach(store.routines) { routine in
+                  Text(routine.name).tag(Optional(routine.id))
+                }
+              }
+            }
+          }
+        }
         Section {
           Week(date: todayDate, workouts: $workouts) { editingSchedule = true }
             .contextMenu { scheduleAction }
             .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }.listSectionMargins(.horizontal, 20)
+        if let schedule = store.schedule, !schedule.isEmpty {
+          Section("Weekly Plan") {
+            ForEach(0..<7) { offset in
+              if let day = Calendar.current.date(byAdding: .day, value: offset, to: todayDate),
+                let id = schedule[Calendar.current.component(.weekday, from: day)],
+                let routine = store.routines.first(where: { $0.id == id })
+              {
+                let gym = store.gym ?? store.locations.first?.id
+                let chosen = offset == 0
+                  ? store.routines.first(where: { $0.id == selectedRoutine }) ?? routine : routine
+                let count = chosen.exercises.count { $0.planned(at: gym) != nil }
+                LabeledContent(day.formatted(.dateTime.weekday(.wide)), value: "\(chosen.name) · \(count) exercises")
+              }
+            }
+          }
+        }
         Section {
           ForEach(store.routines) { routine in
             Button { draft = routine } label: {
@@ -635,6 +682,10 @@ struct Today: View {
       }
       .contentMargins(.top, 6, for: .scrollContent)
       .contentMargins(.bottom, 24, for: .scrollContent)
+      .task(id: "\(store.gym ?? store.locations.first?.id ?? "")-\(store.revision)") {
+        let gym = store.gym ?? store.locations.first?.id
+        lastRoutineAtGym = try? await store.read { try $0.lastRoutine(at: gym) }
+      }
       .sheet(isPresented: $editingSchedule) {
         ScheduleEditor(schedule: store.schedule ?? [:], routines: store.routines) {
           store.schedule = $0.isEmpty ? nil : $0
@@ -757,6 +808,49 @@ private struct HeroState: Equatable {
   init(state: HeroState, start: @escaping () -> Void) {
     self.state = state
     self.start = start
+  }
+}
+
+private struct GymManager: View {
+  @Environment(Store.self) private var store
+  @Environment(\.dismiss) private var dismiss
+  @State private var name = ""
+  @State private var editing: GymLocation?
+
+  var body: some View {
+    NavigationStack {
+      List {
+        ForEach(store.locations) { gym in
+          Button(gym.name) {
+            editing = gym
+            name = gym.name
+          }
+        }
+        .onDelete { indices in
+          var locations = store.locations
+          locations.remove(atOffsets: indices)
+          store.gyms = locations
+          if !locations.contains(where: { $0.id == store.gym }) { store.gym = locations.first?.id }
+        }
+        TextField(editing == nil ? "New gym" : "Gym name", text: $name)
+        Button(editing == nil ? "Add Gym" : "Save Name") {
+          var locations = store.locations
+          let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+          guard !trimmed.isEmpty else { return }
+          if let editing, let index = locations.firstIndex(where: { $0.id == editing.id }) {
+            locations[index].name = trimmed
+          } else {
+            locations.append(.init(id: UUID().uuidString, name: trimmed))
+          }
+          store.gyms = locations
+          editing = nil
+          name = ""
+        }
+        .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      }
+      .navigationTitle("Gyms")
+      .toolbar { Button("Done") { dismiss() } }
+    }
   }
 }
 
@@ -1061,6 +1155,7 @@ struct SettingsView: View {
   @AppStorage("haptics") private var haptics = true
   @Environment(Store.self) private var store
   @Environment(\.dismiss) var dismiss
+  @State private var managingGyms = false
   var body: some View {
     @Bindable var model = store
     let dark = colorScheme == .dark || !followSystemAppearance
@@ -1082,6 +1177,7 @@ struct SettingsView: View {
               Text("\($0) seconds").tag($0)
             }
           }
+          Button("Manage Gyms", systemImage: "building.2") { managingGyms = true }
           if store.rest > 0, alarmAccess == .denied,
             let settings = URL(string: UIApplication.openSettingsURLString)
           {
@@ -1112,6 +1208,7 @@ struct SettingsView: View {
       }
       .scrollContentBackground(.hidden)
       .background(canvas)
+      .sheet(isPresented: $managingGyms) { GymManager() }
       .task {
         for await access in AlarmManager.shared.authorizationUpdates { alarmAccess = access }
       }

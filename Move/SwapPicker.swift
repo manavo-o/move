@@ -11,7 +11,7 @@ extension Workout {
     replacement.priorNames = (old.priorNames ?? []) + [old.identity]
     let restored = replacement.restoreName(name)
     guard !pending.isEmpty, replacement.timed == old.timed,
-      name != old.name, restored || name != old.historyKey
+      name != old.name, restored || name != old.movementKey
     else { return }
     replacement.sets = pending.map { $0.unlogged() }
     if let existing = exercises.firstIndex(where: { $0.id == replacement.id }) {
@@ -81,7 +81,7 @@ enum Substitutions {
     init(original: Exercise, known: [String: Int]) {
       self.init(
         originalName: original.name,
-        originalHistoryKey: original.historyKey,
+        originalHistoryKey: original.movementKey,
         timed: original.timed,
         known: known
       )
@@ -154,7 +154,7 @@ enum Substitutions {
   static func fallbackCandidates(for original: Exercise) -> [String] {
     quickEmptyCandidates(
       originalName: original.name,
-      originalHistoryKey: original.historyKey,
+      originalHistoryKey: original.movementKey,
       timed: original.timed,
       known: [:]
     ) ?? []
@@ -164,17 +164,17 @@ enum Substitutions {
     if query.isEmpty,
       let quick = quickEmptyCandidates(
         originalName: original.name,
-        originalHistoryKey: original.historyKey,
+        originalHistoryKey: original.movementKey,
         timed: original.timed,
         known: known
       )
     {
       return quick
     }
-    let rawKey = ExerciseSearch.normalize(original.historyKey)
-    let key = ExerciseSearch.canonical(normalizedKey: rawKey) ?? original.historyKey
+    let rawKey = ExerciseSearch.normalize(original.movementKey)
+    let key = ExerciseSearch.canonical(normalizedKey: rawKey) ?? original.movementKey
     return ExerciseSearch.suggestions(query, known: known).filter {
-      $0 != key && $0 != original.name && $0 != original.historyKey
+      $0 != key && $0 != original.name && $0 != original.movementKey
         && $0.localizedCaseInsensitiveContains("plank") == original.timed
     }
   }
@@ -200,7 +200,7 @@ enum Substitutions {
   }
 
   static func suggestion(for original: Exercise, from names: [String]) async -> String? {
-    await suggestion(forHistoryKey: original.historyKey, from: names)
+    await suggestion(forHistoryKey: original.movementKey, from: names)
   }
 }
 
@@ -273,7 +273,7 @@ struct SwapPicker: View {
       revision: store.revision,
       id: original.id,
       name: original.name,
-      historyKey: original.historyKey
+      historyKey: original.movementKey
     )
     NavigationStack {
       List {
@@ -309,7 +309,7 @@ struct SwapPicker: View {
         text: $query, prompt: original.timed ? "Search timed exercises" : "Search exercises"
       )
       .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
-      .onChange(of: original.historyKey) {
+      .onChange(of: original.movementKey) {
         suggested = nil
         emptyReady = false
         emptySource = nil
@@ -321,7 +321,7 @@ struct SwapPicker: View {
         let currentSource = sourceKey
         let snapshotKnown = store.totals
         let originalName = original.name
-        let originalHistoryKey = original.historyKey
+        let originalHistoryKey = original.movementKey
         let timed = original.timed
         let firstPass = await Self.runDetached {
           () -> ([String], Substitutions.CandidateIndex?)? in
@@ -414,12 +414,12 @@ struct SwapPicker: View {
         id: SuggestionKey(
           isEmpty: query.isEmpty,
           ready: emptyReady,
-          historyKey: original.historyKey
+          historyKey: original.movementKey
         )
       ) {
         guard query.isEmpty, suggested == nil, emptyReady else { return }
         let candidates = Array(emptyCandidates.prefix(24))
-        let historyKey = original.historyKey
+        let historyKey = original.movementKey
         try? await Task.sleep(for: .milliseconds(250))
         guard !Task.isCancelled, query.isEmpty, suggested == nil else { return }
         let result = await Substitutions.suggestion(forHistoryKey: historyKey, from: candidates)

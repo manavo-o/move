@@ -932,3 +932,38 @@ extension Flow {
     capture("Routine with previous sets")
   }
 }
+
+extension Flow {
+  @MainActor func testGymsLimitRoutinesAndKeepSetEditing() {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launchArguments = ["-testJournal", UUID().uuidString]
+    app.launch()
+    app.buttons["Settings"].tap()
+    app.buttons["Manage Gyms"].tap()
+    for gym in ["Home", "Campus"] {
+      let field = app.textFields["New gym"]
+      XCTAssertTrue(field.waitForExistence(timeout: 5))
+      field.tap()
+      field.typeText(gym)
+      app.buttons["Add Gym"].tap()
+      XCTAssertTrue(app.buttons[gym].waitForExistence(timeout: 5))
+    }
+    app.navigationBars["Gyms"].buttons["Done"].tap()
+    app.navigationBars["Settings"].buttons["Done"].tap()
+    app.swipeUp()
+    app.buttons.containing(.staticText, identifier: "Upper Body").firstMatch.tap()
+    app.buttons["Exercise Bench Press"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Set 2 target"].firstMatch.waitForExistence(timeout: 5))
+    let home = app.switches["Home"].firstMatch
+    if !home.isHittable { app.swipeUp() }
+    home.switches.firstMatch.tap()
+    XCTAssertEqual(home.value as? String, "0")
+    capture("Exercise gyms")
+    app.navigationBars.buttons.firstMatch.tap()
+    app.buttons["Start Workout"].firstMatch.tap()
+    XCTAssertTrue(app.buttons["Minimize"].waitForExistence(timeout: 6))
+    XCTAssertFalse(app.staticTexts["Bench Press"].exists)
+    XCTAssertFalse(app.buttons["Options for Bench Press"].exists)
+  }
+}
