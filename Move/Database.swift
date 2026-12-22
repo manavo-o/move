@@ -815,9 +815,49 @@ final class Database {
     }
   }
 
+  func lastRoutine(at gym: String?) throws -> String? {
+    guard let gym else { return try latest()?.name }
+    var result: String?
+    try query(
+      """
+      SELECT session.name FROM session
+      WHERE json_extract(session.payload,'$.gym')=?
+        OR (json_extract(session.payload,'$.gym') IS NULL AND EXISTS (
+          SELECT 1 FROM lift WHERE lift.sessionID=session.id
+            AND substr(lift.name,instr(lift.name,char(31))+1)=? AND instr(lift.name,char(31))>0
+        ))
+      ORDER BY session.ended DESC LIMIT 1
+      """, [.text(gym), .text(gym)]
+    ) { result = text($0) }
+    return result
+  }
+
+  func suggestsIncrease(for key: String, gym: String?) throws -> Bool {
+    var sessions = [[Entry]]()
+    try query(
+      """
+      SELECT session.payload FROM lift JOIN session ON session.id=lift.sessionID
+      WHERE lift.name=? AND (
+        CASE WHEN instr(lift.name,char(31)) > 0 THEN substr(lift.name,instr(lift.name,char(31))+1)
+        ELSE coalesce(json_extract(session.payload,'$.gym'),'') END
+      )=?
+      ORDER BY lift.ended DESC LIMIT 2
+      """, [.text(key), .text(gym ?? "")]
+    ) { row in
+      let workout = try decodePayload(Workout.self, row, 0)
+      sessions.append(PreviousSets(session: workout, key: key).sets)
+    }
+    guard sessions.count == 2, let weight = sessions.first?.first?.weight, weight > 0 else {
+      return false
+    }
+    return sessions.allSatisfy { sets in
+      sets.count == 2 && sets.allSatisfy { $0.weight == weight && $0.reps >= 12 }
+    }
+  }
+
   func totals() throws -> [String: Int] {
     var counts = [String: Int]()
-    try query("SELECT name,sets FROM liftSummary") {
+    try query("SELECT name,sets FROM \(Self.movementSummary)") {
       counts[text($0)] = Int(sqlite3_column_int64($0, 1))
     }
     return counts
@@ -880,11 +920,30 @@ final class Database {
     return (start, end)
   }
 
+  private static let movement =
+    "CASE WHEN instr(name,char(31)) > 0 THEN substr(name,1,instr(name,char(31))-1) ELSE name END"
+  private static let movementSummary =
+    "(SELECT \(movement) AS name,sum(sets) AS sets,sum(sessions) AS sessions,max(bestKg) AS bestKg,max(bestReps) AS bestReps FROM liftSummary GROUP BY 1)"
+
+  private func seriesFilter(name: String, since: Date, gym: String?, combineGyms: Bool)
+    -> ([BindValue], String)
+  {
+    var args: [BindValue] = [.text(name), .real(since.timeIntervalSince1970)]
+    var filter = "FROM lift WHERE \(combineGyms ? Self.movement : "name")=? AND ended>=?"
+    if let gym {
+      filter += """
+       AND (CASE WHEN instr(name,char(31)) > 0 THEN substr(name,instr(name,char(31))+1)
+       ELSE (SELECT json_extract(payload,'$.gym') FROM session WHERE id=lift.sessionID) END)=?
+      """
+      args.append(.text(gym))
+    }
+    return (args, filter)
+  }
+
   private func seriesPoints(
-    name: String, since: Date, reps: Bool, buckets: Int
+    name: String, since: Date, reps: Bool, buckets: Int, gym: String? = nil, combineGyms: Bool = false
   ) throws -> [LiftPoint] {
-    let args: [BindValue] = [.text(name), .real(since.timeIntervalSince1970)]
-    let filter = "FROM lift WHERE name=? AND ended>=?"
+    let (args, filter) = seriesFilter(name: name, since: since, gym: gym, combineGyms: combineGyms)
     guard let (start, end) = try seriesRange(args: args, filter: filter) else { return [] }
     let span = max(end - start, 1)
     let scale = Double(buckets - 1)
@@ -905,22 +964,23 @@ final class Database {
   func series(name: String, since: Date, reps: Bool, buckets: Int = 130) throws -> [LiftPoint] {
     try withReadSnapshot {
       try withCancellationHandler {
-        try seriesPoints(name: name, since: since, reps: reps, buckets: buckets)
+        try seriesPoints(name: name, since: since, reps: reps, buckets: buckets, combineGyms: true)
       }
     }
   }
 
   func seriesWithFallback(
-    name: String, since: Date, preferReps: Bool?, buckets: Int = 130
+    name: String, since: Date, preferReps: Bool?, buckets: Int = 130,
+    gym: String? = nil, combineGyms: Bool = false
   ) throws -> (points: [LiftPoint], isReps: Bool) {
     try withReadSnapshot {
       try withCancellationHandler {
         if let preferReps {
-          let points = try seriesPoints(name: name, since: since, reps: preferReps, buckets: buckets)
+          let points = try seriesPoints(
+            name: name, since: since, reps: preferReps, buckets: buckets, gym: gym, combineGyms: combineGyms)
           return (points, preferReps)
         }
-        let args: [BindValue] = [.text(name), .real(since.timeIntervalSince1970)]
-        let filter = "FROM lift WHERE name=? AND ended>=?"
+        let (args, filter) = seriesFilter(name: name, since: since, gym: gym, combineGyms: combineGyms)
         guard let (start, end) = try seriesRange(args: args, filter: filter) else {
           return ([], false)
         }
@@ -965,7 +1025,7 @@ struct LiftSummary: Codable, Sendable {
 extension Database {
   func summary(matching search: String = "", offset: Int? = nil) throws -> [LiftSummary] {
     var records = [LiftSummary]()
-    var sql = "SELECT name,sets,sessions,bestKg,bestReps FROM liftSummary"
+    var sql = "SELECT name,sets,sessions,bestKg,bestReps FROM \(Self.movementSummary)"
     var args = [BindValue]()
     if !search.isEmpty {
       sql += " WHERE instr(lower(name),lower(?)) > 0"
@@ -1000,7 +1060,7 @@ extension Database {
       conditions.append("instr(lower(name),lower(?)) > 0")
       args.append(.text(search))
     }
-    var sql = "SELECT name,sets,sessions,bestKg,bestReps FROM liftSummary"
+    var sql = "SELECT name,sets,sessions,bestKg,bestReps FROM \(Self.movementSummary)"
     if !conditions.isEmpty { sql += " WHERE " + conditions.joined(separator: " AND ") }
     sql += " ORDER BY name"
     if let limit {

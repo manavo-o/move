@@ -5,9 +5,11 @@ import Synchronization
 struct RepTarget: Codable, Equatable {
   var lower: Int
   var upper: Int
+  var toFailure: Bool?
+  var isFailure: Bool { toFailure == true }
   var isRange: Bool { lower != upper }
-  var isValid: Bool { lower > 0 && upper >= lower && upper <= 9999 }
-  var label: String { isRange ? "\(lower)–\(upper)" : "\(lower)" }
+  var isValid: Bool { isFailure ? lower == 0 && upper == 0 : lower > 0 && upper >= lower && upper <= 9999 }
+  var label: String { isFailure ? "Failure" : isRange ? "\(lower)–\(upper)" : "\(lower)" }
 }
 
 struct Entry: Codable, Identifiable, Equatable {
@@ -19,7 +21,7 @@ struct Entry: Codable, Identifiable, Equatable {
   var goal: RepTarget { target ?? RepTarget(lower: reps, upper: reps) }
   var isValid: Bool { reps > 0 && weight >= 0 && weight.isFinite }
   var canComplete: Bool {
-    isValid || (reps == 0 && !goal.isRange && goal.isValid && weight >= 0 && weight.isFinite)
+    isValid || (reps == 0 && !goal.isRange && !goal.isFailure && goal.isValid && weight >= 0 && weight.isFinite)
   }
 
   func unlogged() -> Entry { Entry(reps: 0, target: goal) }
@@ -35,6 +37,22 @@ struct Entry: Codable, Identifiable, Equatable {
   }
 }
 
+struct GymVariant: Codable, Equatable {
+  struct Movement: Codable, Equatable {
+    var name: String
+    var historyName: String?
+    var historyStart: Date?
+  }
+
+  var utName: String
+  var home: Movement?
+}
+
+struct GymLocation: Codable, Identifiable, Equatable {
+  var id: String
+  var name: String
+}
+
 struct Exercise: Codable, Identifiable, Equatable {
   var id = UUID()
   var name: String
@@ -42,6 +60,37 @@ struct Exercise: Codable, Identifiable, Equatable {
   var sets = (0..<3).map { _ in Entry() }
   var historyName: String?
   var historyStart: Date?
+  var gym: String?
+  var gymVariant: GymVariant?
+  var onlyAt: String?
+  var availableGyms: [String]?
+  var separateGymHistory: Bool?
+  var paused: Bool?
+  var restSeconds: Int?
+
+  func planned(at location: String?) -> Exercise? {
+    guard paused != true else { return nil }
+    if let location {
+      if let availableGyms, !availableGyms.contains(location) { return nil }
+      if availableGyms == nil, let onlyAt, onlyAt != location { return nil }
+    }
+    var exercise = self
+    if let gymVariant, let location {
+      let home = gymVariant.home ?? .init(
+        name: name, historyName: historyName, historyStart: historyStart)
+      let movement = location == "UT" ? .init(name: gymVariant.utName) : home
+      exercise.name = movement.name
+      exercise.historyName = movement.historyName
+      exercise.historyStart = movement.historyStart
+    }
+    if separateGymHistory ?? (gymVariant != nil || gym != nil) {
+      exercise.gym = location
+    } else {
+      exercise.gym = nil
+    }
+    return exercise
+  }
+
   struct Identity: Codable, Equatable {
     let id: UUID
     let name: String
@@ -68,7 +117,11 @@ struct Exercise: Codable, Identifiable, Equatable {
     return true
   }
 
-  var historyKey: String { historyName ?? name }
+  var movementKey: String { historyName ?? name }
+  var historyKey: String {
+    guard let gym else { return movementKey }
+    return movementKey + "\u{001F}" + gym
+  }
   var timed: Bool { historyKey.localizedCaseInsensitiveContains("plank") }
 
   mutating func editName(_ newName: String, keepingHistory: Bool, matchingHistory: String? = nil) {
@@ -77,7 +130,7 @@ struct Exercise: Codable, Identifiable, Equatable {
     if restoreName(trimmed) { return }
     priorNames = (priorNames ?? []) + [identity]
     if keepingHistory {
-      historyName = historyKey == trimmed ? nil : historyKey
+      historyName = movementKey == trimmed ? nil : movementKey
     } else {
       id = UUID()
       icon = nil
@@ -96,7 +149,7 @@ struct Exercise: Codable, Identifiable, Equatable {
     guard !sets.isEmpty else { return "No sets" }
     let unit = timed ? "sec" : "reps"
     if let sharedGoal {
-      return "\(sets.count) × \(sharedGoal.label) \(unit)"
+      return sharedGoal.isFailure ? "\(sets.count) sets to failure" : "\(sets.count) × \(sharedGoal.label) \(unit)"
     }
     let targets = sets.prefix(4).map { $0.goal.label }.joined(separator: ", ")
     if sets.count > 4 { return "\(sets.count) sets · \(targets), … \(unit)" }
@@ -114,6 +167,7 @@ struct Workout: Codable, Identifiable {
   var icon: String?
   var started = Date.now
   var ended: Date?
+  var gym: String?
   var completed: [Entry] { exercises.flatMap(\.completed) }
   var completedCount: Int {
     exercises.reduce(0) { $0 + $1.sets.count(where: \.done) }
@@ -124,14 +178,16 @@ struct Workout: Codable, Identifiable {
     }
   }
   var duration: Int { Int((ended ?? .now).timeIntervalSince(started)) }
-  func fresh(at date: Date = .now) -> Self {
+  func fresh(at date: Date = .now, gym: String? = nil) -> Self {
     var copy = self
     copy.id = UUID()
     copy.started = date
     copy.ended = nil
-    for i in exercises.indices {
+    copy.gym = gym ?? self.gym
+    copy.exercises = exercises.compactMap { $0.planned(at: copy.gym) }
+    for i in copy.exercises.indices {
       copy.exercises[i].priorNames = nil
-      copy.exercises[i].sets = exercises[i].sets.map { $0.unlogged() }
+      copy.exercises[i].sets = copy.exercises[i].sets.map { $0.unlogged() }
     }
     return copy
   }
@@ -143,6 +199,8 @@ struct Workout: Codable, Identifiable {
 struct Journal: Codable {
   var routines = [Workout]()
   var schedule: [Int: UUID]?
+  var gym: String?
+  var gyms: [GymLocation]?
 
   mutating func removeRoutine(_ id: UUID) {
     routines.removeAll { $0.id == id }
@@ -420,13 +478,22 @@ private final class ReaderQueue {
 
   private func baseSnapshot() -> Journal {
     Journal(
-      routines: routines, schedule: schedule, active: nil, healthQueue: healthQueue,
+      routines: routines, schedule: schedule, gym: gym, gyms: gyms, active: nil, healthQueue: healthQueue,
       goal: goal, rest: rest, pounds: pounds)
+  }
+
+  var gym: String? { didSet { saveBase() } }
+  var gyms: [GymLocation]? { didSet { saveBase() } }
+
+  var locations: [GymLocation] {
+    if let gyms { return gyms }
+    let legacy = routines.flatMap(\.exercises).contains { $0.gymVariant != nil || $0.onlyAt != nil }
+    return legacy ? [.init(id: "Home", name: "Home"), .init(id: "UT", name: "UT")] : []
   }
 
   private func snapshot() -> Journal {
     Journal(
-      routines: routines, schedule: schedule, active: active, healthQueue: healthQueue,
+      routines: routines, schedule: schedule, gym: gym, gyms: gyms, active: active, healthQueue: healthQueue,
       goal: goal, rest: rest, pounds: pounds)
   }
 
@@ -435,6 +502,8 @@ private final class ReaderQueue {
     set {
       batchingBase = true
       routines = newValue.routines
+      gym = newValue.gym
+      gyms = newValue.gyms
       if schedule != newValue.schedule { schedule = newValue.schedule }
       if healthQueue != newValue.healthQueue { healthQueue = newValue.healthQueue }
       if goal != newValue.goal { goal = newValue.goal }
@@ -608,6 +677,8 @@ private final class ReaderQueue {
     batchingBase = true
     routines = initial.routines
     schedule = initial.schedule
+    gym = initial.gym
+    gyms = initial.gyms
     activeState = initial.active
     healthQueue = initial.healthQueue
     goal = initial.goal
@@ -777,7 +848,11 @@ private final class ReaderQueue {
   }
 
   func start(_ routine: Workout) {
-    if activeState == nil { active = routine.fresh() }
+    if activeState == nil {
+      let selected = locations.first { $0.id == gym }?.id ?? locations.first?.id
+      if gym != selected { gym = selected }
+      active = routine.fresh(gym: selected)
+    }
     presenting = true
   }
 }

@@ -735,6 +735,7 @@ struct StrengthChart: View, Equatable {
   let scale: Double
   @Binding var days: Int
   private let isTimed: Bool
+  @State private var gym: String?
   @State private var userReps: Bool?
   @State private var shownReps = false
   @State private var points = [LiftPoint]()
@@ -759,6 +760,12 @@ struct StrengthChart: View, Equatable {
     let metricUnit = shownReps ? (isTimed ? "sec" : "reps") : unit
     let metricScale = shownReps ? 1.0 : scale
     VStack(spacing: 12) {
+      if !store.locations.isEmpty {
+        Picker("Gym", selection: $gym) {
+          Text("All gyms").tag(nil as String?)
+          ForEach(store.locations) { Text($0.name).tag(Optional($0.id)) }
+        }
+      }
       Picker(
         "Metric",
         selection: Binding(
@@ -813,17 +820,21 @@ struct StrengthChart: View, Equatable {
         plotVersion &+= 1
       }
     }
-    .task(id: "\(days)-\(userReps.map(String.init) ?? "auto")-\(store.revision)") {
+    .task(id: "\(days)-\(userReps.map(String.init) ?? "auto")-\(store.revision)-\(gym ?? "")") {
       loading = true
       let start =
         days == 0
         ? Date.distantPast
         : Calendar.current.date(byAdding: .day, value: -days, to: .now) ?? .distantPast
-      let liftName = name
+      let liftName = String(name.split(separator: "\u{001F}", maxSplits: 1).first ?? Substring(name))
+      let selectedGym = gym
+      let combineGyms = true
       let preferReps = userReps
       do {
         let result = try await store.read {
-          try $0.seriesWithFallback(name: liftName, since: start, preferReps: preferReps)
+          try $0.seriesWithFallback(
+            name: liftName, since: start, preferReps: preferReps,
+            gym: selectedGym, combineGyms: combineGyms)
         }
         try Task.checkCancellation()
         shownReps = result.isReps

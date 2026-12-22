@@ -210,7 +210,7 @@ struct WorkoutEditor: View {
     !workout.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       && !workout.exercises.isEmpty
       && workout.exercises.allSatisfy { exercise in
-        exercise.sets.allSatisfy { (live && !$0.done) || $0.isValid }
+        exercise.sets.allSatisfy { (live && !$0.done) || $0.isValid || (!live && $0.goal.isFailure) }
       }
   }
 
@@ -269,7 +269,10 @@ struct WorkoutEditor: View {
         ForEach(workout.exercises.enumerated(), id: \.element.id) { index, exercise in
           if live {
             exerciseSection(index, exercise)
-          } else {
+            if exercise.sets.count == 2 && exercise.sets.allSatisfy({ $0.goal.isFailure }) {
+              ProgressionHint(key: exercise.historyKey, gym: workout.gym)
+            }
+          } else if exercise.paused != true {
             NavigationLink(value: index) {
               HStack(spacing: 12) {
                 if let icon = exercise.icon {
@@ -282,8 +285,20 @@ struct WorkoutEditor: View {
               }
             }
             .accessibilityIdentifier("Exercise \(exercise.name)")
+            .contextMenu {
+              Button("Pause Exercise") { workout.exercises[index].paused = true }
+            }
           }
         }.onMove { workout.exercises.move(fromOffsets: $0, toOffset: $1) }
+        if !live && workout.exercises.contains(where: { $0.paused == true }) {
+          Section("Paused Exercises") {
+            ForEach(workout.exercises.indices.filter { workout.exercises[$0].paused == true }, id: \.self) { index in
+              Button("Resume \(workout.exercises[index].name)") {
+                workout.exercises[index].paused = nil
+              }
+            }
+          }
+        }
         if workout.exercises.isEmpty {
           VStack(spacing: 12) {
             Image(systemName: "dumbbell.fill").font(.largeTitle).foregroundStyle(Color.ember)
@@ -650,12 +665,40 @@ struct ExerciseSection: View {
     if live {
       sets
     } else {
-      List { sets }
+      List {
+        sets
+        if !store.locations.isEmpty { gyms }
+      }
         .navigationTitle(snapshot.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
           ToolbarItem(placement: .topBarTrailing) { options }
         }
+    }
+  }
+
+  private var gyms: some View {
+    Section("Gyms") {
+      ForEach(store.locations) { location in
+        Toggle(location.name, isOn: Binding(
+          get: {
+            exercise.availableGyms?.contains(location.id)
+              ?? (exercise.onlyAt.map { $0 == location.id } ?? true)
+          },
+          set: { enabled in
+            var available = Set(exercise.availableGyms ?? store.locations.map(\.id).filter {
+              exercise.onlyAt == nil || $0 == exercise.onlyAt
+            })
+            if enabled { available.insert(location.id) }
+            else { available.remove(location.id) }
+            exercise.availableGyms = available.sorted()
+          }
+        ))
+      }
+      Toggle("Separate weight history", isOn: Binding(
+        get: { exercise.separateGymHistory ?? (exercise.gymVariant != nil) },
+        set: { exercise.separateGymHistory = $0 }
+      ))
     }
   }
 
@@ -676,7 +719,7 @@ struct ExerciseSection: View {
             Text(snapshot.name).font(.headline).foregroundStyle(Color.primary).fixedSize(
               horizontal: false, vertical: true)
             if let common {
-              Text(common.label + (timed ? " sec" : " reps")).font(.subheadline.weight(.medium))
+              Text(common.isFailure ? "To failure" : common.label + (timed ? " sec" : " reps")).font(.subheadline.weight(.medium))
                 .foregroundStyle(Color.secondary)
             }
           }
@@ -721,7 +764,7 @@ struct ExerciseSection: View {
               if exercise.isComplete {
                 TimerControl.shared.stop()
               } else {
-                TimerControl.shared.start(store.rest, name: exercise.name)
+                TimerControl.shared.start(exercise.restSeconds ?? store.rest, name: exercise.name)
               }
             },
             allDone: { exercise.isComplete }
@@ -1134,6 +1177,7 @@ private struct TargetEditor: View {
   @State private var lower: String
   @State private var upper: String
   @State private var range: Bool
+  @State private var failure: Bool
   @State private var limit: Int
   @FocusState private var focused: String?
   let timed: Bool
@@ -1141,7 +1185,8 @@ private struct TargetEditor: View {
   let apply: (RepTarget, Bool) -> Void
 
   init(goal: RepTarget, timed: Bool, setCount: Int, apply: @escaping (RepTarget, Bool) -> Void) {
-    _lower = State(initialValue: String(goal.lower))
+    _lower = State(initialValue: String(goal.isFailure ? 8 : goal.lower))
+    _failure = State(initialValue: goal.isFailure)
     _upper = State(initialValue: goal.isRange ? String(goal.upper) : "")
     _range = State(initialValue: goal.isRange)
     _limit = State(initialValue: max(timed ? 120 : 20, min(9999, goal.upper)))
@@ -1151,6 +1196,7 @@ private struct TargetEditor: View {
   }
 
   private var target: RepTarget? {
+    if failure { return RepTarget(lower: 0, upper: 0, toFailure: true) }
     guard let minimum = Int(lower), let maximum = Int(range ? upper : lower) else { return nil }
     let value = RepTarget(lower: minimum, upper: maximum)
     return value.isValid && value.isRange == range ? value : nil
@@ -1226,10 +1272,11 @@ private struct TargetEditor: View {
     NavigationStack {
       ScrollView {
         VStack(spacing: 18) {
+          if !timed { Toggle("To failure", isOn: $failure) }
           Picker("Target type", selection: $range) {
             Text("Fixed").tag(false)
             Text("Range").tag(true)
-          }.pickerStyle(.segmented)
+          }.pickerStyle(.segmented).disabled(failure)
           .onChange(of: range) { _, enabled in
             focused = nil
             if enabled, upper.isEmpty, let minimum = Int(lower), (1...9999).contains(minimum) {
@@ -1239,7 +1286,7 @@ private struct TargetEditor: View {
           }
           VStack(spacing: 4) {
             readout
-            if let target {
+            if let target, !failure {
               slider(for: target)
               HStack {
                 Text("1")
@@ -1504,3 +1551,22 @@ private struct ExerciseNameEditor: View {
     }
   }
 #endif
+
+private struct ProgressionHint: View {
+  @Environment(Store.self) private var store
+  let key: String
+  let gym: String?
+  @State private var ready = false
+
+  var body: some View {
+    Group {
+      if ready {
+        Text("Try the next weight. Both sets reached 12 reps at the same weight in your last two sessions here.")
+          .font(.footnote).foregroundStyle(.secondary)
+      }
+    }
+    .task(id: key + (gym ?? "")) {
+      ready = (try? await store.read { try $0.suggestsIncrease(for: key, gym: gym) }) ?? false
+    }
+  }
+}
